@@ -36,7 +36,13 @@ REPO_ROOT = Path(rt.REPO_ROOT)
 def _small_cfg(**overrides) -> rt.ProofConfig:
     """A proof configuration small enough to run repeatedly in CI."""
 
-    params = dict(max_molecules=120, epochs=1, hidden_dim=16, num_layers=2)
+    # max_molecules has to be large enough that the validation split carries
+    # both classes, or no calibrator can be fitted and the proof's calibrator
+    # checks cannot run. Tox21 NR-AR is ~4% positive, so a 12-molecule
+    # validation split reliably has none; 400 molecules gives val=40 with
+    # positives. epochs/hidden_dim/num_layers stay small -- they do not affect
+    # the split, only the runtime.
+    params = dict(max_molecules=400, epochs=1, hidden_dim=16, num_layers=2)
     params.update(overrides)
     return rt.ProofConfig(**params)
 
@@ -91,7 +97,9 @@ def passing_archive(tmp_path_factory) -> dict:
     report = json.loads(report_path.read_text(encoding="utf-8"))
     # The CLI names the run after the clock; find what it actually wrote.
     run_id = report["run_id"]
-    for name in ("checkpoint.pt", "manifest.json"):
+    # Every artifact the manifest lists has to come along, or verify_manifest
+    # fails on the missing file before reaching whatever a test is checking.
+    for name in ("checkpoint.pt", "manifest.json", "calibrator.json"):
         src = root / run_id / name
         dest = root / "fixture" / name
         dest.parent.mkdir(exist_ok=True)

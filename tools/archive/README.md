@@ -142,11 +142,87 @@ it possible.
 Do the export while the `karthik-iyer-la-trobe-university` entity is still
 reachable.
 
+## Were the old weights ever exported? No.
+
+`scripts/ci/collect-tox21-artifacts.sh` exported stage outputs, IG
+explanations, metrics CSVs, the gate env file and logs. It referenced no
+checkpoint of any kind. Worse, every copy helper returned 0 on failure — when
+the remote directory was missing, and after rsync, scp and tar had all failed —
+so `set -e` could not see a failed copy, and `if-no-files-found: warn` on the
+upload step let an empty artifact through. **A green CI run therefore proves
+that the Tox21 numbers were printed, not that the model behind them survived.**
+
+That is now gated. See *Requiring the weights* below.
+
+### Checking the old Vast volume
+
+The place to look is `/data/mjepa/experiments/<paper workflow run id>` on the
+Vast volume, with the run id taken from the W&B `m-jepa` project, which groups
+runs by it.
+
+**This has not been verified, and cannot be from a cloud session.** A path of
+that name does exist inside the development container, which is misleading, so
+for the avoidance of a false positive:
+
+```
+$ findmnt -T /data
+TARGET SOURCE   FSTYPE OPTIONS
+/      /dev/vda ext4   rw,relatime,...
+```
+
+`/data` is on the container's own root disk, not an attached volume. Its 177
+`experiments/` subdirectories are named with Unix timestamps from the current
+day and were still being created while the test suite ran; they are this
+repository's test fixtures. A recursive search for `*.pt`, `*.ckpt` and
+`*.safetensors` anywhere under `/data` returns **zero files**. None of this says
+anything about the real volume.
+
+To check the real one, from a host that can reach the Vast machine — the same
+credentials the collector uses (`VAST_USER`, `VAST_HOST`, `VAST_PORT`,
+`EXPERIMENTS_ROOT`):
+
+```bash
+ssh -p "$VAST_PORT" "$VAST_USER@$VAST_HOST" \
+  "ls -la '${EXPERIMENTS_ROOT%/}/<run-id>/finetune' && \
+   find '${EXPERIMENTS_ROOT%/}/<run-id>' -name '*.pt' -printf '%s\t%p\n' | sort -n"
+```
+
+If checkpoints are there, archive them with `manifest` and verify before
+spending anything on compute. If they are not, the published weights are gone
+and a reproduction is a new experiment — see the section above on why that is
+true of the config as well.
+
+### Requiring the weights
+
+`scripts/ci/verify_weight_export.py` hashes every collected checkpoint into
+`weights_manifest.json` (path, size, SHA-256) and checks it against an
+expectation the caller declares:
+
+| declaration | what is required |
+| --- | --- |
+| `TOX21_TASKS` + `TOX21_SEEDS` | every `<assay>/seed_<seed>/ft_best.pt` |
+| `TOX21_TASKS` only | at least one usable checkpoint per assay |
+| neither | only that *some* checkpoint was collected |
+
+The expectation is declared, never inferred from what landed on disk: inferring
+it would make a run that exported nothing expect nothing and pass, which is the
+defect being fixed. A file under 256 bytes counts as truncated, which catches a
+failed transfer that left a short file in place. `TOX21_REQUIRE_WEIGHTS=0`
+downgrades the gate to a warning, and the `baseline` stage sets it, because that
+stage evaluates the frozen encoder and fine-tunes nothing.
+
 ## Order of work
 
 Each step is cheap and the next one depends on it, so run them in this order.
 Only the last costs GPU money.
 
+0. **Look for the old weights before anything else.** Check
+   `/data/mjepa/experiments/<run-id>/finetune` on the Vast volume (see *Checking
+   the old Vast volume* above for the exact command). If the checkpoints are
+   intact, archiving and re-evaluating them costs almost nothing and makes
+   steps 3–5 unnecessary. *Not yet verified — it cannot be done from a cloud
+   session, and the `/data/mjepa/experiments` path visible in the development
+   container is test debris on the container's own disk, not that volume.*
 1. **Export the W&B run record** (command 4). Minutes, no GPU. It is the only
    surviving copy of the published hyperparameters and the per-assay scores,
    and it sits under a university entity.
@@ -213,7 +289,7 @@ be conflated by omission.
 
 `roundtrip` trains a small model on real bundled Tox21 data with a real
 Bemis–Murcko scaffold split, archives it, then restores it **in a separate
-Python process** and re-evaluates. Fourteen checks, all of which must pass:
+Python process** and re-evaluates. Eighteen checks, all of which must pass:
 
 1. the evaluation was not empty, and
 2. no split was empty, and
@@ -227,7 +303,45 @@ Python process** and re-evaluates. Fourteen checks, all of which must pass:
 10–13. `roc_auc`, `pr_auc`, `n` and `positives` are *exactly* equal, not within
    a tolerance — a restored model in `eval()` mode on the same inputs has no
    legitimate source of drift, and a tolerance would only hide one;
-14. the test split's `split_id` is reproduced from the manifest's config alone.
+14. the test split's `split_id` is reproduced from the manifest's config alone;
+15. the calibrator was actually fitted, not recorded as skipped;
+16. its state is restored from the archived JSON exactly;
+17. calibration is **not** the identity — a temperature of exactly 1.0 would
+   make check 18 pass while proving nothing;
+18. the calibrated probabilities — the numbers a paper reports — hash
+   identically before and after the round trip.
+
+### Why the calibrator is checked separately
+
+Encoder and head are not the last thing between a molecule and a published
+number. The pipeline fits a calibrator on the validation split and applies it
+to the test logits, so an archive can restore both weight tensors bitwise and
+still report different probabilities. Checks 15–18 close that gap; the clause
+about the identity calibrator is there because the comparison is otherwise
+satisfiable by a calibrator that does nothing.
+
+Only two of the three calibration methods this repository supports can be
+archived at all:
+
+| method | persisted state | restorable |
+| --- | --- | --- |
+| `temperature` (the default) | one float | yes |
+| `platt` | `coef`, `intercept` | yes |
+| `isotonic` | `status`, `type`, `n_samples` | **no** |
+
+`experiments/case_study.py` fits an `IsotonicRegression` on the validation
+probabilities and discards it, persisting only the three descriptive fields.
+An isotonic-calibrated run therefore cannot have its calibrator restored from
+the archive; it would have to be refitted, which needs the validation split
+*and* that split's logits from the restored model. `fit_calibrator` refuses
+isotonic with that explanation rather than appearing to cover it.
+
+Tox21 assays are heavily imbalanced, so a reduced molecule budget routinely
+yields a validation split with one class and no calibrator can be fitted. That
+is a property of the budget, not a defect in the archive, but it must never
+pass silently: the proof fails by default and `--allow-uncalibrated` makes it
+continue while recording `calibrator_restore_proven` as **NOT PROVEN**, with
+the headline reading `PROOF PASSED WITH GAPS`.
 
 The first four exist because the harness once passed without them. Run after
 `tests/data`, which replaces `data.scaffold_split` in `sys.modules`, the proof
@@ -236,15 +350,25 @@ logit vectors hash identically (`e3b0c442…`, the SHA-256 of the empty string)
 and every metric is `None` on both sides. A proof that compares nothing must
 fail, so now it does.
 
-Measured on this repository at commit `42af1a4`, CPU, 400 molecules of `NR-AR`,
-3 epochs: **14/14 passed**, in 6 to 19 s depending on what else the box is
-doing. Splits 320/40/40 with 6/1/4 positives; test `roc_auc`
+Measured on this repository, CPU, 400 molecules of `NR-AR`, 3 epochs:
+**18/18 passed** in 8.1–8.9 s across repeated runs (6 to 19 s historically,
+depending on what else the box is doing). Splits 320/40/40 with 6/1/4 positives; test `roc_auc`
 0.6319444444444444 identical across the process boundary. Across three
 independent runs the split ids (`6cf62db0d132524c`, `de2d3dd55ccc0bae`,
 `039b7019502c5e11`), the logits hash (`bbd44ba2ec3e2dd3…`) and even the
 checkpoint's file SHA-256 (`ae5b49395fdb5565…`) were byte-identical, so the
-proof is reproducible and not only self-consistent. The roc_auc is a smoke
-number and means nothing about the model.
+proof is reproducible and not only self-consistent. The fitted temperature was
+0.8907723426818848, moving the reported probability by up to 1.667e-02, and the
+calibrated probability vector hashed to `f47a2cf6064b86dc…` on both sides of
+the process boundary. The roc_auc is a smoke number and means nothing about
+the model.
+
+Both failure modes were confirmed by mutation rather than assumed. Tampering
+with the archived `calibrator.json` is caught by the manifest's file SHA-256
+before the calibrator is even applied. Making the restoring process apply a
+temperature 1.000001x off — a change too small to alter any rounded metric —
+fails check 18 with `before=f47a2cf6064b86dc… after=85fddc87598596ae…`.
+Disabling the identity guard while calibration was a no-op fails check 17.
 
 ### Why the restore is strict
 
