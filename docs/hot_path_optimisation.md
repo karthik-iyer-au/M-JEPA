@@ -3,7 +3,10 @@
 This records a set of changes that replace dense adjacency matrix products and
 per-graph Python loops with scatter/gather over the edge list. Every number
 below was measured in this repository, on CPU, on real molecules; nothing is
-estimated.
+estimated. Timing and equivalence were checked on both published datasets (all
+12 Tox21 assays and ESOL in full) and then on ten molecular and synthetic
+datasets in total, so the result is attributable to the code rather than to one
+molecule distribution.
 
 ## What was slow, and why
 
@@ -151,6 +154,108 @@ hot paths take graphs, and the graphs come from this repository's own
 featuriser. The repository's own `data/moleculenet_dc.py` loader remains
 unexercised, and `tests/data/test_moleculenet_dc.py` still skips.
 
+### Across the MolSanity dataset family
+
+Tox21 and ESOL are the two published datasets, so they are the ones that matter
+for the reproduction run. To check that the result is a property of the code and
+not of those two molecule distributions, the same measurement was repeated on
+every dataset in MolSanity's registry that this repository's featuriser can
+actually load — ten in all, spanning 1 to 930 atoms per graph and three
+different node-feature widths.
+
+Batches here are sized to a **fixed node budget of 6000**, not a fixed molecule
+count, because the dense adjacency is what is being removed: at a fixed molecule
+count FreeSolv (mean 18 atoms) and SIDER (mean 58) would be timed against dense
+matrices differing by an order of magnitude in area, and the speedups would not
+be comparable. A fixed node budget puts every dataset against roughly the same
+136 MB matrix, so the per-dataset numbers differ only by molecule mix.
+
+Median of five runs after a warm-up, 4 CPU threads, full pipeline
+(collate -> `_build_graph_view` -> `_encode_graph` -> pool -> backward):
+
+| Dataset | Mols | Nodes | Edges | `gcn` before / after | | `gat` before / after | | `mpnn` before / after | |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `BBBP` | 133 | 5974 | 12398 | 2320 / 114.4 | **20.3x** | 2212 / 112.5 | **19.7x** | 721 / 126.9 | **5.7x** |
+| `BACE` | 91 | 5913 | 12298 | 1941 / 63.8 | **30.4x** | 1755 / 104.4 | **16.8x** | 390 / 111.7 | **3.5x** |
+| `ClinTox` | 168 | 5953 | 12276 | 2385 / 106.2 | **22.5x** | 2308 / 116.4 | **19.8x** | 474 / 128.5 | **3.7x** |
+| `SIDER` | 96 | 5988 | 12242 | 2346 / 67.3 | **34.8x** | 2177 / 60.9 | **35.8x** | 465 / 89.0 | **5.2x** |
+| `Tox21` | 165 | 5979 | 12192 | 2507 / 70.0 | **35.8x** | 1875 / 61.6 | **30.4x** | 412 / 92.4 | **4.5x** |
+| `Lipophilicity` | 128 | 5979 | 12598 | 2232 / 90.8 | **24.6x** | 2609 / 115.1 | **22.7x** | 481 / 140.7 | **3.4x** |
+| `ESOL` | 225 | 5994 | 12178 | 2501 / 73.0 | **34.3x** | 2069 / 77.1 | **26.8x** | 511 / 129.0 | **4.0x** |
+| `FreeSolv` | 342 | 5974 | 11708 | 2225 / 69.5 | **32.0x** | 2283 / 72.3 | **31.6x** | 491 / 100.9 | **4.9x** |
+| `SynthMotifs` | 200 | 6000 | 11594 | 1985 / 129.7 | **15.3x** | 2043 / 155.9 | **13.1x** | 492 / 158.2 | **3.1x** |
+| `MUTAG` | 188 | 3371 | 7442 | 455 / 52.5 | **8.7x** | 572 / 40.8 | **14.0x** | 166 / 75.3 | **2.2x** |
+
+Summed over all ten: `gcn` **20.90 s -> 0.84 s (24.9x)**, `gat`
+**19.90 s -> 0.92 s (21.7x)**, `mpnn` **4.60 s -> 1.15 s (4.0x)**. Per-dataset
+medians 27.5x, 21.3x and 3.8x. MUTAG is the one dataset that could not reach the
+node budget — it has only 188 graphs of 18 atoms, so its batch is 3371 nodes —
+and it is correspondingly the weakest cell (8.7x on `gcn`), which is the same
+size dependence ESOL showed: the dense cost grows as N^2 (N^3 for `gcn`) and the
+sparse cost with the edge count, so the advantage is a function of batch node
+count, not of chemistry. The spread among the nine datasets that do reach 6000
+nodes (15.3x-35.8x on `gcn`) is wider than the underlying effect: at five
+repeats the after-numbers carry a 5-10% run-to-run spread on a step of 60-160 ms,
+so individual cells should be read as a range.
+
+`dmpnn` needed more repeats to say anything at all, because its step is ~300 ms
+with a 20-60 ms spread. At five repeats it ranged from 0.78x to 1.40x, including
+an apparent **slowdown** on MUTAG. That did not survive checking: re-measured
+with 15 repeats back-to-back in both orders, MUTAG came out 1.36x faster both
+times (213 -> 156 ms and 245 -> 180 ms). The five-repeat `dmpnn` cells were
+therefore discarded and the whole column re-measured at 15 repeats:
+
+| Dataset | Before | After | Ratio |
+| --- | ---: | ---: | ---: |
+| `BBBP` | 345 ± 38 ms | 299 ± 27 ms | 1.16x |
+| `BACE` | 302 ± 18 ms | 323 ± 33 ms | 0.94x |
+| `ClinTox` | 390 ± 38 ms | 298 ± 27 ms | 1.31x |
+| `SIDER` | 336 ± 24 ms | 324 ± 17 ms | 1.04x |
+| `Tox21` | 417 ± 63 ms | 313 ± 19 ms | 1.33x |
+| `Lipophilicity` | 320 ± 16 ms | 297 ± 19 ms | 1.08x |
+| `ESOL` | 362 ± 49 ms | 338 ± 20 ms | 1.07x |
+| `FreeSolv` | 407 ± 40 ms | 280 ± 12 ms | 1.45x |
+| `SynthMotifs` | 372 ± 22 ms | 299 ± 25 ms | 1.24x |
+| `MUTAG` | 196 ± 26 ms | 180 ± 19 ms | 1.09x |
+
+**Honest reading of that column: `dmpnn` gains about 1.1-1.2x and most
+individual cells are not separable from noise.** Summed, 3.45 s -> 2.95 s
+(1.17x); per-dataset median 1.12x; on a min-of-15 basis 1.13x. Only four of ten
+cells are more than 1.5 standard deviations apart, and `BACE` reads 0.94x
+(-0.55 sd). This is the expected size of the effect rather than a disappointment:
+`DMPNN` never used the dense adjacency in the first place, so it gains only from
+`_encode_graph` no longer cloning a 136 MB matrix to set its diagonal and from
+the faster pooling. The large speedups belong to the three `GNNEncoder`
+branches, which did.
+
+Equivalence was checked on all ten before any of this was timed: `get_batch`
+bitwise against `block_diag` at two batch sizes, the float64 dense-vs-sparse
+identity for all three branches via both `adj` and `edge_index`, the float32
+pipeline through `_encode_graph` with gradients, and pooling and attentive
+readout against their loops. **Worst relative difference anywhere across the ten
+datasets: 5.90e-07**, on graphs from 1 to 930 nodes and node-feature widths of
+2, 4 and 7. Harness: `check_molsanity_datasets.py`.
+
+**What was and was not covered, and why.** Of MolSanity's registry:
+
+* `MolMotif` and `CrippenLogP` are derived from BBBP, and `MolMotifHard` from
+  Tox21 (`extras={"source_dataset": ...}`) — they relabel the same molecules, so
+  they add no graph topology these paths have not already seen. Not run.
+* `Benzene`, `FluorideCarbonyl` and `ShapeGGen` need GraphXAI, which will not
+  build here. Blocked.
+* `DILI` and `hERG` need PyTDC, which is not installed. Blocked.
+* `MIMIC`, `eICU`, `HiRID` and `AmsterdamUMCdb` are credential-gated ICU
+  datasets, out of scope under the project's data-licence rule. Blocked.
+* `BA-2Motifs` downloads only as a pickle. Unpickling a downloaded file executes
+  arbitrary code, so it was skipped rather than trusted; `SynthMotifs` and
+  `MUTAG` already cover the synthetic and non-molecular regime. Not run.
+
+One environment change was needed and is worth recording because a reproduction
+run depends on this environment: `jinja2` 3.1.6 and `MarkupSafe` 3.0.4 were
+installed into system site-packages, because `torch_geometric` 2.8.1 imports
+`jinja2` on the TUDataset path used to load MUTAG. `torch` stayed at 2.11.0+cpu
+throughout.
+
 ## Negative results
 
 * **Assembling the block-diagonal adjacency directly was slower and was
@@ -173,10 +278,12 @@ Each change was checked against the code it replaced before being kept.
   formulations agree to **5.7e-14 relative** across `mpnn`/`gcn`/`gat`, with and
   without isolated graphs. `AttnReadout` agrees to 8.9e-16, and its gradient to
   1.6e-15. They compute the same function.
-* **Checked on both published datasets and on all 12 Tox21 assays, not one.**
-  ESOL's results are above; the Tox21 per-assay sweep is below. Across the two
-  datasets this is 12 assays plus 1128 ESOL molecules, and **no check anywhere
-  exceeded 3.48e-07 relative**.
+* **Checked on both published datasets, on all 12 Tox21 assays, and on ten
+  datasets in total.** ESOL's results are above, as is the MolSanity-family
+  sweep; the Tox21 per-assay sweep is below. Together that is 12 Tox21 assays,
+  1128 ESOL molecules and ten datasets spanning 1 to 930 atoms per graph with
+  node-feature widths of 2, 4 and 7, and **no check anywhere exceeded 5.90e-07
+  relative**.
 * **Checked on all 12 assays, not one.** Every check below was re-run per assay
   on 400 real molecules each (4800 molecule instances in total, spanning the
   whole file): the float64 identity for all three branches both via `adj` and
@@ -204,8 +311,10 @@ Each change was checked against the code it replaced before being kept.
   gaps in graph ids, one node per graph, edgeless molecules.
 
 Harnesses: `check_equiv.py`, `check_pipeline.py`, `check_all_assays.py`,
-`check_esol.py`, `bench_final.py`, `bench_all_assays.py`, `bench_esol.py`,
-`bench_dmpnn_repeat.py` (scratch, not committed — they import the pre-change
+`check_esol.py`, `check_molsanity_datasets.py`, `bench_final.py`,
+`bench_all_assays.py`, `bench_esol.py`, `bench_molsanity_datasets.py`,
+`bench_dmpnn_repeat.py`, `bench_dmpnn_mutag.py`, `bench_dmpnn_family.py`
+(scratch, not committed — they import the pre-change
 implementations by copy). The committed
 equivalents are `tests/test_hot_path_equivalence.py`, which pins the same
 behaviour on synthetic fixtures so it stays fast in CI.
