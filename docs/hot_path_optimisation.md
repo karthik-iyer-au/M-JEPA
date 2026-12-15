@@ -114,13 +114,42 @@ Batch size 256 on NR-AR (8709 nodes, 17712 edges), best of two runs.
 | `mask_subgraph` | 60.26 ms | 39.65 ms | 1.5x |
 | `GraphDataset.get_batch` | 47.66 ms | 47.50 ms | unchanged |
 
-### Not covered
+### ESOL (the regression half of the published results)
 
-ESOL, the regression half of the published results, is fetched through DeepChem,
-which is not installed in this environment (the same missing dependency that
-skips `tests/data/test_moleculenet_dc.py`). The changes are dataset-independent
-— they touch batching, message passing and pooling, not anything Tox21-specific
-— but that is reasoning, not measurement, and ESOL is unmeasured here.
+All 1128 molecules, batch size 256 (6438 nodes, 13042 edges, 158 MB adjacency),
+median of five runs after a warm-up.
+
+| Backbone | Before | After | Speedup |
+| --- | ---: | ---: | ---: |
+| `gcn` | 2299.3 ± 58 ms | 107.4 ± 10 ms | **21.4x** |
+| `gat` | 2186.9 ± 105 ms | 143.1 ± 7 ms | **15.3x** |
+| `mpnn` | 630.5 ± 150 ms | 134.9 ± 5 ms | **4.7x** |
+| `dmpnn` | 406.9 ± 27 ms | 313.7 ± 23 ms | 1.3x |
+
+ESOL gains less than Tox21 (21x against 40x for `gcn`) and the reason is
+expected rather than surprising: its molecules are much smaller — mean 25.6
+atoms against Tox21's ~35, so 6438 batch nodes against ~9000 — and the dense
+cost grows as N^2 (N^3 for `gcn`) while the sparse cost grows with the edge
+count. **The advantage therefore widens as batch node count rises**, which is
+the direction a GPU run moves in.
+
+Equivalence was re-checked on ESOL in full — bitwise batching at four batch
+sizes, float64 encoder identity for all three branches via both `adj` and
+`edge_index`, the float32 pipeline through `_encode_graph`, pooling, attentive
+readout, and gradients through collate -> encode -> pool. **Worst relative
+difference 2.38e-07** (float32 `gat` gradients). ESOL also covers a size regime
+Tox21 does not: molecules down to 4 atoms. Harness: `check_esol.py`.
+
+A note on how ESOL was obtained: DeepChem 2.5.0 installs cleanly but is not
+importable here, because its `trans` module requires TensorFlow. Installing
+TensorFlow to read a 1128-row CSV was not worth perturbing an environment a
+paid reproduction run depends on, so the canonical Delaney file DeepChem itself
+downloads was read directly
+(`deepchemdata.s3.us-west-1.amazonaws.com/datasets/delaney-processed.csv`), and
+DeepChem was uninstalled again. This changes nothing about what is tested: the
+hot paths take graphs, and the graphs come from this repository's own
+featuriser. The repository's own `data/moleculenet_dc.py` loader remains
+unexercised, and `tests/data/test_moleculenet_dc.py` still skips.
 
 ## Negative results
 
@@ -144,6 +173,10 @@ Each change was checked against the code it replaced before being kept.
   formulations agree to **5.7e-14 relative** across `mpnn`/`gcn`/`gat`, with and
   without isolated graphs. `AttnReadout` agrees to 8.9e-16, and its gradient to
   1.6e-15. They compute the same function.
+* **Checked on both published datasets and on all 12 Tox21 assays, not one.**
+  ESOL's results are above; the Tox21 per-assay sweep is below. Across the two
+  datasets this is 12 assays plus 1128 ESOL molecules, and **no check anywhere
+  exceeded 3.48e-07 relative**.
 * **Checked on all 12 assays, not one.** Every check below was re-run per assay
   on 400 real molecules each (4800 molecule instances in total, spanning the
   whole file): the float64 identity for all three branches both via `adj` and
@@ -171,8 +204,9 @@ Each change was checked against the code it replaced before being kept.
   gaps in graph ids, one node per graph, edgeless molecules.
 
 Harnesses: `check_equiv.py`, `check_pipeline.py`, `check_all_assays.py`,
-`bench_final.py`, `bench_all_assays.py`, `bench_dmpnn_repeat.py` (scratch, not
-committed — they import the pre-change implementations by copy). The committed
+`check_esol.py`, `bench_final.py`, `bench_all_assays.py`, `bench_esol.py`,
+`bench_dmpnn_repeat.py` (scratch, not committed — they import the pre-change
+implementations by copy). The committed
 equivalents are `tests/test_hot_path_equivalence.py`, which pins the same
 behaviour on synthetic fixtures so it stays fast in CI.
 
