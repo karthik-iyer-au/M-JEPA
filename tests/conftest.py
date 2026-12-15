@@ -151,11 +151,57 @@ def wb():
         wandb.finish()
 
 
+_ARTIFACT_DIRS = ("outputs", "reports", "ckpts", "analysis", "cache", "wandb")
+
+
+def _tracked_by_git(path: Path) -> bool:
+    """True when ``path`` holds files committed to the repository it sits in.
+
+    Resolved from the working directory, because that is where the cleanup
+    below resolves ``path``. A directory outside any git checkout reports
+    False; the "existed before the session" guard covers that case.
+    """
+
+    import subprocess
+
+    try:
+        out = subprocess.run(
+            ["git", "ls-files", "--error-unmatch", "--", str(path)],
+            capture_output=True,
+            text=True,
+            cwd=Path.cwd(),
+        )
+    except Exception:
+        return False
+    return out.returncode == 0
+
+
 @pytest.fixture(scope="session", autouse=True)
 def clean_artifacts():
+    """Remove artifact directories the suite itself created.
+
+    This used to ``rmtree`` every name in ``_ARTIFACT_DIRS`` unconditionally,
+    relative to the working directory. Run from the repository root that
+    deleted the committed ``reports/`` tree -- including
+    ``reports/ig_grid_data/ig_grid_snapshot.tgz``, which exists precisely so the
+    IG-ablation evidence survives container reclamation, and the round-2
+    response letter. On a Vast instance it also deleted live stage outputs.
+
+    Two guards now apply: a directory is removed only if it did not exist when
+    the session started, and never if git tracks files under it.
+    """
+
+    pre_existing = {d for d in _ARTIFACT_DIRS if Path(d).exists()}
     yield
-    for d in ("outputs", "reports", "ckpts", "analysis", "cache", "wandb"):
-        shutil.rmtree(Path(d), ignore_errors=True)
+    for name in _ARTIFACT_DIRS:
+        path = Path(name)
+        if not path.exists():
+            continue
+        if name in pre_existing:
+            continue
+        if _tracked_by_git(path):
+            continue
+        shutil.rmtree(path, ignore_errors=True)
 
 
 @pytest.fixture(autouse=True)

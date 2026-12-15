@@ -1,0 +1,390 @@
+"""Export the run record from W&B, which is the only place it still exists.
+
+``tools/archive/pin.py`` shows that 22 of the ``tox21`` stage's values -- the
+architecture and the optimisation recipe -- are declared ``bestcfg_only`` in
+``scripts/ci/bestcfg_policy.yml`` and are read at run time from the best-config
+produced by a W&B hyperparameter sweep. The workflow pins which sweeps, under
+entity ``karthik-iyer-la-trobe-university``, project ``m-jepa``. So the
+published hyperparameters are not in Git and not in any surviving CI artifact.
+They are in that W&B project, and this script copies them out.
+
+It also answers, by measurement rather than assumption, whether W&B holds the
+*weights*: ``--verdict`` lists every file attached to the runs that would have
+saved a checkpoint and counts those with a weight extension.
+
+This talks to the GraphQL endpoint over plain HTTPS rather than through the
+``wandb`` client, which on recent versions defaults to a different host and
+blocks on a local service process. Authentication is HTTP Basic with username
+``api``; the key comes from ``WANDB_API_KEY`` or from a network proxy that
+injects it.
+
+    PYTHONPATH=. python -m tools.archive.wandb_export --verdict
+    PYTHONPATH=. python -m tools.archive.wandb_export --out /data/mjepa/archive/wandb
+
+Nothing here needs a GPU. Run it before the owning account's access changes.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import json
+import os
+import re
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Any, Iterator
+
+from tools.archive.manifest import (
+    ArchiveManifest,
+    ArtifactRecord,
+    canonical_config_hash,
+    capture_environment,
+    git_describe,
+)
+from tools.archive.pin import REPO_ROOT, load_workflow_env
+from tools.archive.storage import sha256_file
+
+__all__ = [
+    "WEIGHT_SUFFIXES",
+    "WandbError",
+    "export",
+    "graphql",
+    "main",
+    "sweep_targets",
+    "weights_verdict",
+]
+
+GRAPHQL_URL = "https://api.wandb.ai/graphql"
+
+# Extensions a PyTorch checkpoint would carry. Matched case-insensitively
+# against the full stored file name.
+WEIGHT_SUFFIXES = (".pt", ".pth", ".ckpt", ".safetensors", ".bin")
+_WEIGHT_RE = re.compile(r"\.(pt|pth|ckpt|safetensors|bin)$", re.IGNORECASE)
+
+# Runs that would have written weights, by display name. The pretrain stage
+# writes ``encoder.pt``; finetune and tox21 write head/full checkpoints.
+WEIGHT_WRITING_STAGES = ("pretrain", "finetune", "tox21", "grid", "sweep")
+
+
+class WandbError(RuntimeError):
+    """The W&B API refused or failed."""
+
+
+def sweep_targets(event_name: str = "push") -> dict[str, Any]:
+    """Read entity, project and sweep ids from the workflow, never typed here."""
+
+    env = load_workflow_env(event_name=event_name)
+    sweeps = [
+        env.get(key)
+        for key in ("WANDB_SWEEP_ID1", "WANDB_SWEEP_ID2")
+        if isinstance(env.get(key), str) and env.get(key)
+    ]
+    return {
+        "entity": env.get("WANDB_ENTITY"),
+        "project": env.get("WANDB_PROJECT"),
+        "sweeps": sweeps,
+    }
+
+
+def graphql(query: str, variables: dict[str, Any], *, timeout: int = 120) -> dict[str, Any]:
+    """POST one GraphQL query and return ``data``, raising on any error."""
+
+    body = json.dumps({"query": query, "variables": variables}).encode("utf-8")
+    request = urllib.request.Request(GRAPHQL_URL, data=body, method="POST")
+    request.add_header("Content-Type", "application/json")
+    key = os.environ.get("WANDB_API_KEY")
+    if key:
+        token = base64.b64encode(f"api:{key}".encode("utf-8")).decode("ascii")
+        request.add_header("Authorization", f"Basic {token}")
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace")[:500]
+        raise WandbError(f"HTTP {exc.code} from the W&B API: {detail}") from exc
+    except urllib.error.URLError as exc:
+        raise WandbError(f"could not reach the W&B API: {exc.reason}") from exc
+    if payload.get("errors"):
+        raise WandbError(json.dumps(payload["errors"])[:500])
+    data = payload.get("data")
+    if data is None:
+        raise WandbError("the W&B API returned no data")
+    return data
+
+
+_RUN_PAGE = """
+query($e:String!,$p:String!,$f:JSONString,$after:String,$files:Int!){
+  project(name:$p, entityName:$e){
+    runs(first:50, filters:$f, after:$after, order:"-createdAt"){
+      totalCount
+      pageInfo{ hasNextPage endCursor }
+      edges{ node{
+        name displayName jobType state createdAt group sweepName
+        config summaryMetrics
+        files(first:$files){ edges{ node{ name sizeBytes } } }
+      } }
+    }
+  }
+}
+"""
+
+
+def iter_runs(
+    entity: str,
+    project: str,
+    *,
+    name_regex: str | None = None,
+    max_runs: int = 200,
+    files_per_run: int = 200,
+) -> Iterator[dict[str, Any]]:
+    """Page through runs, newest first, optionally filtered by display name."""
+
+    filters = json.dumps({"display_name": {"$regex": name_regex}}) if name_regex else None
+    after: str | None = None
+    seen = 0
+    while seen < max_runs:
+        data = graphql(
+            _RUN_PAGE,
+            {
+                "e": entity,
+                "p": project,
+                "f": filters,
+                "after": after,
+                "files": files_per_run,
+            },
+        )
+        runs = data["project"]["runs"]
+        for edge in runs["edges"]:
+            yield edge["node"]
+            seen += 1
+            if seen >= max_runs:
+                return
+        if not runs["pageInfo"]["hasNextPage"]:
+            return
+        after = runs["pageInfo"]["endCursor"]
+
+
+def weights_verdict(
+    entity: str, project: str, *, runs_per_stage: int = 40
+) -> dict[str, Any]:
+    """Measure whether W&B holds any checkpoint files.
+
+    Returns per-stage counts of runs inspected, files seen, and files whose name
+    ends in a weight extension. A verdict of zero is evidence, not an
+    assumption: the file listing it is computed from is included.
+    """
+
+    per_stage: dict[str, Any] = {}
+    total_weight_files = 0
+    for stage in WEIGHT_WRITING_STAGES:
+        runs_seen = 0
+        files_seen = 0
+        weight_files: list[dict[str, Any]] = []
+        example_names: set[str] = set()
+        try:
+            for run in iter_runs(
+                entity, project, name_regex=stage, max_runs=runs_per_stage
+            ):
+                runs_seen += 1
+                for edge in run["files"]["edges"]:
+                    node = edge["node"]
+                    files_seen += 1
+                    example_names.add(node["name"].split("/")[-1])
+                    if _WEIGHT_RE.search(node["name"]):
+                        weight_files.append(
+                            {
+                                "run": run["displayName"],
+                                "file": node["name"],
+                                "bytes": node["sizeBytes"],
+                            }
+                        )
+        except WandbError as exc:
+            per_stage[stage] = {"error": str(exc)}
+            continue
+        total_weight_files += len(weight_files)
+        per_stage[stage] = {
+            "runs_inspected": runs_seen,
+            "files_seen": files_seen,
+            "weight_files": weight_files,
+            "distinct_file_names": sorted(example_names)[:25],
+        }
+    return {
+        "weight_suffixes": list(WEIGHT_SUFFIXES),
+        "total_weight_files_found": total_weight_files,
+        "weights_recoverable_from_wandb": total_weight_files > 0,
+        "per_stage": per_stage,
+    }
+
+
+_SWEEP = """
+query($e:String!,$p:String!,$s:String!){
+  project(name:$p, entityName:$e){
+    sweep(sweepName:$s){ id name state config bestLoss runCount }
+  }
+}
+"""
+
+_PROJECT = """
+query($e:String!,$p:String!){ project(name:$p, entityName:$e){ id name runCount } }
+"""
+
+
+def _decode(value: Any) -> Any:
+    """W&B returns config and summary as JSON strings; parse where possible."""
+
+    if isinstance(value, str):
+        try:
+            return json.loads(value)
+        except Exception:
+            return value
+    return value
+
+
+def export(
+    out_dir: str | Path,
+    *,
+    event_name: str = "push",
+    max_runs: int = 200,
+    include_verdict: bool = True,
+) -> dict[str, Any]:
+    """Pull sweeps, recent runs and the weights verdict into ``out_dir``."""
+
+    target = sweep_targets(event_name)
+    if not target["entity"] or not target["project"]:
+        raise WandbError(f"could not read entity/project from the workflow: {target}")
+    entity, project = target["entity"], target["project"]
+
+    out = Path(out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+
+    payload: dict[str, Any] = {"target": target, "sweeps": {}, "errors": []}
+    payload["project"] = graphql(_PROJECT, {"e": entity, "p": project})["project"]
+
+    for sweep_id in target["sweeps"]:
+        try:
+            sweep = graphql(_SWEEP, {"e": entity, "p": project, "s": sweep_id})["project"]["sweep"]
+        except WandbError as exc:
+            payload["errors"].append({"sweep": sweep_id, "error": str(exc)})
+            continue
+        payload["sweeps"][sweep_id] = sweep
+
+    runs: list[dict[str, Any]] = []
+    try:
+        for run in iter_runs(entity, project, max_runs=max_runs):
+            run["config"] = _decode(run.get("config"))
+            run["summaryMetrics"] = _decode(run.get("summaryMetrics"))
+            run["files"] = [e["node"] for e in run["files"]["edges"]]
+            runs.append(run)
+    except WandbError as exc:
+        payload["errors"].append({"runs_error": str(exc)})
+    payload["runs"] = runs
+    payload["n_runs_exported"] = len(runs)
+
+    if include_verdict:
+        try:
+            payload["weights_verdict"] = weights_verdict(entity, project)
+        except WandbError as exc:
+            payload["errors"].append({"verdict_error": str(exc)})
+
+    export_path = out / "wandb_export.json"
+    export_path.write_text(
+        json.dumps(payload, indent=2, sort_keys=True, default=str), encoding="utf-8"
+    )
+
+    verdict = payload.get("weights_verdict", {})
+    manifest = ArchiveManifest(
+        run_id="wandb-export",
+        stage="wandb_export",
+        dataset=f"{entity}/{project}",
+        seeds=[],
+        config={"target": target},
+        config_sha256=canonical_config_hash({"target": target}),
+        splits=[],
+        artifacts=[
+            ArtifactRecord(
+                path="wandb_export.json",
+                role="run_record",
+                file_sha256=sha256_file(export_path),
+                bytes=export_path.stat().st_size,
+            )
+        ],
+        metrics={
+            "project_run_count": payload["project"].get("runCount"),
+            "n_sweeps": len(payload["sweeps"]),
+            "n_runs_exported": payload["n_runs_exported"],
+            "weights_recoverable_from_wandb": verdict.get("weights_recoverable_from_wandb"),
+            "total_weight_files_found": verdict.get("total_weight_files_found"),
+            "n_errors": len(payload["errors"]),
+        },
+        source=git_describe(REPO_ROOT),
+        environment=capture_environment(),
+        result_class="production",
+        notes=(
+            "Sweep configs, run configs and summary metrics exported from W&B. "
+            "These are the hyperparameters bestcfg_policy.yml marks as "
+            "unavailable from the repository. Includes a measured verdict on "
+            "whether W&B holds any checkpoint files."
+        ),
+    )
+    manifest.write(out / "manifest.json")
+    return payload
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--out", help="directory to write the export into")
+    parser.add_argument(
+        "--verdict",
+        action="store_true",
+        help="only report whether W&B holds checkpoint files, and exit",
+    )
+    parser.add_argument("--event", default="push", choices=["push", "workflow_dispatch"])
+    parser.add_argument("--max-runs", type=int, default=200)
+    args = parser.parse_args(argv)
+
+    target = sweep_targets(args.event)
+    print(f"entity/project : {target['entity']}/{target['project']}")
+    print(f"sweeps         : {', '.join(target['sweeps']) or '<none found>'}")
+
+    if args.verdict:
+        verdict = weights_verdict(target["entity"], target["project"])
+        print(f"\nweight files found: {verdict['total_weight_files_found']}")
+        for stage, info in verdict["per_stage"].items():
+            if "error" in info:
+                print(f"  {stage:9s}: error: {info['error']}")
+                continue
+            print(
+                f"  {stage:9s}: {info['runs_inspected']:3d} runs, "
+                f"{info['files_seen']:5d} files, "
+                f"{len(info['weight_files'])} with a weight extension"
+            )
+        print(
+            "\nverdict: weights are "
+            + ("RECOVERABLE" if verdict["weights_recoverable_from_wandb"] else "NOT recoverable")
+            + " from W&B"
+        )
+        return 0
+
+    if not args.out:
+        parser.error("--out is required unless --verdict is given")
+
+    payload = export(args.out, event_name=args.event, max_runs=args.max_runs)
+    print(f"project runs   : {payload['project'].get('runCount')}")
+    print(f"runs exported  : {payload['n_runs_exported']}")
+    for sweep_id, sweep in payload["sweeps"].items():
+        print(f"  sweep {sweep_id}: {sweep.get('runCount')} runs, state={sweep.get('state')}")
+    verdict = payload.get("weights_verdict", {})
+    if verdict:
+        print(f"weight files   : {verdict['total_weight_files_found']}")
+    if payload["errors"]:
+        print("errors:")
+        for err in payload["errors"]:
+            print(f"  {err}")
+    print(f"wrote {Path(args.out) / 'wandb_export.json'}")
+    return 0 if not payload["errors"] else 2
+
+
+if __name__ == "__main__":  # pragma: no cover
+    raise SystemExit(main())
