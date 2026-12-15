@@ -340,39 +340,101 @@ measurement, as no CUDA device was available.
 
 Harness: `bench_no_dense_adj.py`.
 
-## Determinism: an open regression in the GAT branch
+## Determinism: an observed, unexplained, host-dependent effect
 
-Found while verifying the above, and **not fixed**.
+Found while verifying the above. **Not fixed, not reproducible, and — contrary
+to what an earlier revision of this document said — not shown to be a
+regression.** The correction is recorded here rather than quietly dropped,
+because the first conclusion was wrong for an instructive reason.
 
-With the optimised encoder, `gat`'s encode output is not bitwise reproducible
-run to run at 4 CPU threads: **2 of 20 trials** on an idle box, at 3-5e-06
-relative. The dense path it replaced measured **0 of 20** under the same test,
-twice, interleaved. `gcn` and `mpnn` measured 0 of 20 throughout.
+### What was observed
 
-What is known:
+On one host, `gat`'s encode output was not bitwise reproducible across repeated
+calls on identical inputs, at 3-5e-06 relative, on roughly 1 in 10 trials at
+four CPU threads. `gcn` and `mpnn` never showed it. At
+`torch.set_num_threads(1)` everything was exactly reproducible, which is how the
+bitwise proofs above were run.
 
-* It is in the encode step. Pooling alone on a fixed input is deterministic over
-  200 repeats.
-* It is not a logic error. The magnitude sits inside the float32
-  accumulation-order noise already documented here, and at
-  `torch.set_num_threads(1)` both paths are bitwise identical — which is how the
-  equivalence proofs above were run.
-* It could **not** be pinned to an operation. `index_add_` (1-D and 2-D) and
-  `scatter_reduce_` with `amax` are each deterministic in isolation at these
-  sizes; a hand-traced copy of the GAT loop was deterministic over 40 trials x 5
-  repeats; `torch.use_deterministic_algorithms(True)` flags nothing. It did not
-  reproduce on demand in a tight loop, only across trials that construct a fresh
-  encoder, which points at allocation-dependent threading rather than at the
-  maths.
-* A destination-sort fix was tried. The event did not trigger during that test,
-  so **the fix is unverified and was not committed.** Claiming it works is not
-  supportable from the measurements.
+The observations were sound, not another harness artefact: `GNNEncoder` contains
+no dropout at all, and every script called `.eval()`. (Compare the DMPNN trap
+above, which *was* an artefact.)
 
-Practical consequence for the reproduction run: `gat` cannot be called bitwise
-reproducible on multi-threaded CPU. A metric such as AUROC will not move at
-5e-06 on embeddings, so this is unlikely to affect reported numbers, but a
-determinism-critical evaluation should pin `torch.set_num_threads(1)`, where the
-behaviour is exactly reproducible.
+### Why the "regression" claim was withdrawn
+
+The original comparison was the sparse encoder at **2 of 20** trials against the
+dense one it replaced at **0 of 20**. That is not evidence of a difference. For
+an event with a ~10% per-trial rate, the chance of seeing none in 20 trials is
+`0.9^20` = **12%**, so the dense arm's clean sheet is entirely consistent with
+it having the same rate. Two arms of 20 trials cannot separate 10% from 0%. The
+claim outran the sample size.
+
+A second clue also pointed away from the sparse path: in one run, dense-vs-dense
+and dense-vs-sparse reported the *identical* worst value, 6.260e-06. That
+happens when call 0 differs from every later call, not when calls differ
+randomly — a comparison of a path against itself, with no code difference
+involved, showed the effect.
+
+### What the follow-up found
+
+On a second host — same code, same commit — the effect is **absent**:
+
+| Test | Trials | Nondeterministic |
+| --- | ---: | ---: |
+| In-process trials, current contract | 60 | 0 |
+| In-process trials, `dense_adj=True` (old contract) | 60 | 0 |
+| Same A/B under induced CPU contention | 80 | 0 |
+| Fresh process per trial (per-process kernel selection) | 60 | 0 |
+| The original catching script, 10 fresh processes | 100 | 0 |
+| Instrumented capture of forward's inputs | 200 | 0 |
+
+**0 of 420.** Since `models/encoder.py` is unchanged between the two hosts, and
+an interleaved A/B of the old and new batch contracts on the same host shows no
+difference, the cause is environmental rather than in this code. The most likely
+candidates are a different physical CPU behind the shared host, a consequent
+difference in oneDNN kernel dispatch, or a noisy neighbour.
+
+Host fingerprint for whoever sees it next, so the two can be compared:
+
+```
+torch 2.11.0+cpu, OpenMP 201511, Intel MKL-DNN v3.10.2, ATen parallel: OpenMP
+Intel(R) Xeon(R) Processor @ 2.10GHz
+avx512f avx512dq avx512bw avx512vl avx512_bf16 avx512_fp16 avx_vnni fma
+```
+
+### What was ruled out
+
+* Not the pooling: deterministic over 200 repeats on a fixed input.
+* Not a single primitive: `index_add_` (1-D and 2-D) and `scatter_reduce_` with
+  `amax` are each deterministic in isolation at these sizes, and
+  `torch.use_deterministic_algorithms(True)` flags nothing in any branch.
+* Not the GAT maths: a hand-traced copy of the loop was deterministic over 40
+  trials x 5 repeats.
+* Not the dense adjacency: removing it changed nothing either way.
+* A destination-sort fix was tried and **not committed** — the event never
+  triggered during that test, so there is no evidence it works, and an
+  unverified fix is worse than a documented defect.
+
+### What was done instead
+
+`utils/determinism.py` provides `bitwise_stability(fn, repeats)`, so the next
+occurrence is *detected* rather than discovered afterwards. It reports the worst
+relative difference, the first repeat that differed, and a `warmup_signature`
+flag that distinguishes "call 0 is the odd one out", which means one-time kernel
+selection or a first-touch allocation and would be hidden by a warm-up call,
+from later calls disagreeing among themselves, which is a genuine race. That
+distinction is the diagnostic this investigation lacked.
+
+Run it on the real hardware before trusting an evaluation's numbers; it is not
+wired into the pipeline, and `tests/test_determinism_check.py` tests the checker
+rather than asserting any encoder is deterministic — an assertion like that
+would make CI fail intermittently on precisely the behaviour being measured.
+
+Practical position for the reproduction run: `gat` has been seen to be
+non-reproducible at the 5e-06 level on one host and cannot be *guaranteed*
+bitwise on multi-threaded CPU. A metric such as AUROC will not move at that
+magnitude, so reported numbers are very unlikely to be affected, but a
+determinism-critical evaluation should check with `bitwise_stability` and, if it
+fires, pin `torch.set_num_threads(1)`.
 
 ## Negative results
 
@@ -435,7 +497,8 @@ version of the dense-adjacency check reported it as one.
 
 Harnesses: `check_equiv.py`, `check_pipeline.py`, `check_all_assays.py`,
 `check_esol.py`, `check_molsanity_datasets.py`, `check_sparse_invariants.py`,
-`check_no_dense_adj.py`, `check_finetune_path.py`, `bench_final.py`,
+`check_no_dense_adj.py`, `check_finetune_path.py`, `hunt_gat.py`,
+`diag_det_trials.py`, `diag_det_ab.py`, `diag_firstcall.py`, `bench_final.py`,
 `bench_all_assays.py`, `bench_esol.py`, `bench_molsanity_datasets.py`,
 `bench_dmpnn_repeat.py`, `bench_dmpnn_mutag.py`, `bench_dmpnn_family.py`,
 `bench_no_dense_adj.py` (scratch, not committed — they import the pre-change
