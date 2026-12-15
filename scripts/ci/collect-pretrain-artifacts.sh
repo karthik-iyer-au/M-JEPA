@@ -121,7 +121,18 @@ copy_remote_path() {
         fi
         echo "::warning::scp failed for directory $label at $remote_path" >&2
       fi
-      if ssh "${SSH_OPTS[@]}" "$REMOTE" "tar -cf - '$remote_path'" | tar -xf - -C "$dest_dir"; then
+      # Archive from the parent directory, so the stream is rooted at the
+      # directory's own name. Without the `cd`, `tar -cf - /abs/path` stores
+      # members as `abs/path/...` (tar strips only the leading slash), and
+      # extracting that rebuilt the whole remote hierarchy under $dest_dir --
+      # e.g. <dest>/srv/mjepa/experiments/<id>/pretrain/... -- so the files
+      # were nowhere the rsync and scp branches above put them. Those two
+      # place the directory *inside* $dest_dir as <basename>/, which is what
+      # this now matches; no --strip-components here, unlike the tox21
+      # collector, whose destination already names the directory itself.
+      local tar_parent="${remote_path%/*}" tar_base="${remote_path##*/}"
+      [[ -z "$tar_parent" || "$tar_parent" == "$remote_path" ]] && tar_parent="/"
+      if ssh "${SSH_OPTS[@]}" "$REMOTE" "cd '$tar_parent' && tar -cf - '$tar_base'" | tar -xf - -C "$dest_dir"; then
         echo "[collect] used tar stream for directory $label from $remote_path" >&2
         return 0
       fi
