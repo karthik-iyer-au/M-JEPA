@@ -99,53 +99,137 @@ class GNNEncoder(nn.Module):
         else:
             raise ValueError(f"Unknown gnn_type: {gnn_type}")
 
-    def forward(self, x: torch.Tensor, adj: torch.Tensor) -> torch.Tensor:
+    @staticmethod
+    def _coo_from_dense(adj: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Convert a dense (or torch.sparse) adjacency to ``(edge_index, weight)``.
+
+        ``edge_index`` follows the PyTorch Geometric convention: row 0 holds the
+        source (neighbour) node, row 1 the destination (aggregating) node. A
+        dense ``adj[i, j]`` contributes to output row ``i`` under
+        ``adj @ h``, so ``i`` is the destination and ``j`` the source.
+        """
+        if adj.is_sparse:
+            adj = adj.coalesce()
+            ij = adj.indices()
+            return torch.stack((ij[1], ij[0])), adj.values()
+        ij = adj.nonzero(as_tuple=True)
+        return torch.stack((ij[1], ij[0])), adj[ij]
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        adj: torch.Tensor | None = None,
+        *,
+        edge_index: torch.Tensor | None = None,
+        edge_weight: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         """Compute node embeddings.
 
         Args:
             x: Node feature tensor of shape (N_total, F).
             adj: Block‑diagonal adjacency matrix of shape (N_total, N_total).
+                Optional when ``edge_index`` is supplied.
+            edge_index: Optional (2, E) tensor in PyTorch Geometric order —
+                row 0 source, row 1 destination. Supplying this skips building
+                and scanning the dense matrix entirely.
+            edge_weight: Optional (E,) bond weights matching ``edge_index``.
+                Defaults to ones.
 
         Returns:
             Node embeddings tensor of shape (N_total, hidden_dim).
+
+        Notes:
+            Message passing is computed with scatter/gather over the edge list
+            rather than dense matrix products. The dense formulation cost
+            O(N^2 * D) per layer for ``mpnn``/``gat`` and O(N^3) for ``gcn``
+            (it materialised an N x N degree matrix), on a block-diagonal
+            adjacency that is ~0.02% non-zero at batch size 256. Outputs agree
+            with the dense formulation to float32 accumulation noise, not
+            bitwise, because scatter accumulates in edge order.
         """
-        h = F.relu(self.input_lin(x))
+        if not torch.is_tensor(x):
+            # ``adj`` is optional so that callers can pass ``edge_index``
+            # instead, which means ``encoder(graph_obj)`` now binds where it
+            # used to fail on a missing argument. Callers such as
+            # ``utils.graph_ops._encode_graph_flex`` probe an encoder's calling
+            # convention with exactly that call and fall back on TypeError, so
+            # raise TypeError rather than failing deeper with AttributeError.
+            raise TypeError(
+                "GNNEncoder.forward expects a node feature tensor as its first "
+                f"argument, got {type(x).__name__}; pass the graph's .x and "
+                "either adj or edge_index."
+            )
+
+        n = x.size(0)
+        if edge_index is None:
+            if adj is None:
+                raise ValueError("GNNEncoder.forward requires either adj or edge_index")
+            edge_index, w = self._coo_from_dense(adj)
+            if edge_weight is not None:
+                w = edge_weight
+        else:
+            w = (
+                edge_weight
+                if edge_weight is not None
+                else x.new_ones(edge_index.size(1))
+            )
+        src, dst = edge_index[0], edge_index[1]
+        w = w.to(dtype=x.dtype)
+
+        def _aggregate(values: torch.Tensor, weights: torch.Tensor) -> torch.Tensor:
+            """Sum ``weights[e] * values[src[e]]`` into row ``dst[e]``."""
+            msg = values.index_select(0, src) * weights.unsqueeze(1)
+            out = values.new_zeros((n, values.size(1)))
+            return out.index_add_(0, dst, msg)
+
         if self.gnn_type == "mpnn":
+            h = F.relu(self.input_lin(x))
             for _ in range(self.num_layers):
-                m = torch.matmul(adj, h)
-                m = self.message_lin(m)
+                m = self.message_lin(_aggregate(h, w))
                 h = F.relu(self.update_lin(h) + m)
-        elif self.gnn_type == "gcn":
-            # Compute symmetric normalised adjacency: D^{-1/2} A D^{-1/2}
-            # Add small epsilon to avoid division by zero
-            deg = torch.sum(adj, dim=1)
-            deg_inv_sqrt = torch.pow(deg + 1e-8, -0.5)
-            D_inv_sqrt = torch.diag(deg_inv_sqrt)
-            A_norm = D_inv_sqrt @ adj @ D_inv_sqrt
-            for _ in range(self.num_layers):
-                h = torch.matmul(A_norm, h)
-                h = self.gcn_lin(h)
-                h = F.relu(h)
-        elif self.gnn_type == "gat":
-            # GAT forward pass: compute node embeddings with attention over neighbours.
-            # Initial linear transformation
-            h = F.relu(self.gat_lin(x))
-            for _ in range(self.num_layers):
-                # Compute attention coefficients e_ij = LeakyReLU(a_src^T h_i + a_dst^T h_j)
-                src = self.att_src(h)  # (N, 1)
-                dst = self.att_dst(h)  # (N, 1)
-                # Broadcast addition: e_ij = src_i + dst_j
-                e = src + dst.T  # (N, N)
-                e = F.leaky_relu(e, negative_slope=0.2)
-                # Mask attention where no edge exists (adjacency weight <= 0)
-                # Use a large negative value so that softmax yields zero
-                zero_vec = -9e15 * torch.ones_like(e)
-                attention = torch.where(adj > 0, e, zero_vec)
-                attention = F.softmax(attention, dim=1)
-                # Optionally weight by bond order (adj) to incorporate bond strengths
-                attention = attention * adj
-                # Compute new embeddings
-                h = torch.matmul(attention, h)
-                h = F.relu(h)
             return h
+
+        if self.gnn_type == "gcn":
+            h = F.relu(self.input_lin(x))
+            # Symmetric normalisation D^{-1/2} A D^{-1/2}, applied per edge.
+            # deg mirrors the dense ``adj.sum(dim=1)`` (a row sum, i.e. grouped
+            # by destination). The epsilon keeps isolated nodes finite; they
+            # have no incident edges, so they still aggregate to zero.
+            deg = w.new_zeros(n).index_add_(0, dst, w)
+            deg_inv_sqrt = torch.pow(deg + 1e-8, -0.5)
+            w_norm = deg_inv_sqrt.index_select(0, dst) * w * deg_inv_sqrt.index_select(
+                0, src
+            )
+            for _ in range(self.num_layers):
+                h = F.relu(self.gcn_lin(_aggregate(h, w_norm)))
+            return h
+
+        # gat
+        # The dense path masked non-edges with -9e15 before a row-wise softmax.
+        # exp(-9e15 - max) underflows to exactly 0 in float32, so the dense
+        # denominator equals a neighbours-only denominator and the segment
+        # softmax below is the same function. Isolated nodes received a uniform
+        # row that was then multiplied by an all-zero adjacency row, giving 0;
+        # here nothing scatters into them, which also gives 0.
+        positive = w > 0
+        if not bool(positive.all()):
+            src = src[positive]
+            dst = dst[positive]
+            w = w[positive]
+        h = F.relu(self.gat_lin(x))
+        for _ in range(self.num_layers):
+            a_src = self.att_src(h).squeeze(-1)
+            a_dst = self.att_dst(h).squeeze(-1)
+            # e_ij = LeakyReLU(att_src(h)_i + att_dst(h)_j), i = destination
+            e = F.leaky_relu(
+                a_src.index_select(0, dst) + a_dst.index_select(0, src),
+                negative_slope=0.2,
+            )
+            e_max = e.new_zeros(n).scatter_reduce_(
+                0, dst, e, reduce="amax", include_self=False
+            )
+            e_exp = torch.exp(e - e_max.index_select(0, dst))
+            denom = e_exp.new_zeros(n).index_add_(0, dst, e_exp)
+            alpha = e_exp / denom.index_select(0, dst)
+            h = F.relu(_aggregate(h, alpha * w))
         return h

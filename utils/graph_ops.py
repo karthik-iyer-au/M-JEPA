@@ -44,6 +44,39 @@ def _edge_index_to_dense(
     return adj
 
 
+def _sparse_inputs_with_self_loops(ei_t, adj_t, num_nodes: int, device):
+    """Build ``(edge_index, edge_weight)`` equal to ``adj.fill_diagonal_(1.0)``.
+
+    The dense path in :func:`_encode_graph` hands encoders an adjacency whose
+    diagonal has been overwritten with ``1.0``, so every node carries a
+    self-loop of weight one. This reproduces that on an edge list:
+
+    * existing self-loops are dropped before the diagonal is appended, because
+      ``fill_diagonal_`` *overwrites* rather than accumulates;
+    * weights are read out of ``adj_t`` at the edge positions when a dense
+      matrix is available, so any non-unit weighting is preserved, and default
+      to ``1.0`` otherwise (every adjacency builder in this repository writes
+      ``1.0``, so the two agree);
+    * the returned ``edge_index`` is in PyTorch Geometric order (row 0 source,
+      row 1 destination), whereas ``g.edge_index`` indexes the adjacency as
+      ``(row, column)`` — i.e. ``(destination, source)``. Molecular graphs here
+      store both directions of every bond, so the two orders describe the same
+      edge set, but the swap keeps the conversion correct for directed inputs.
+    """
+    ei = ei_t.to(device=device, dtype=torch.long).reshape(2, -1)
+    not_a_loop = ei[0] != ei[1]
+    if not bool(not_a_loop.all()):
+        ei = ei[:, not_a_loop]
+    if adj_t is not None:
+        w = adj_t[ei[0], ei[1]].to(dtype=torch.float32)
+    else:
+        w = torch.ones(ei.shape[1], dtype=torch.float32, device=device)
+    loops = torch.arange(num_nodes, device=device, dtype=torch.long)
+    ei = torch.cat([ei, loops.expand(2, num_nodes)], dim=1)
+    w = torch.cat([w, torch.ones(num_nodes, dtype=w.dtype, device=device)])
+    return torch.stack((ei[1], ei[0])), w
+
+
 def _encode_graph(encoder: torch.nn.Module, g: Any):
     """
     Encode a graph object with a given encoder.
@@ -106,6 +139,17 @@ def _encode_graph(encoder: torch.nn.Module, g: Any):
             except Exception:
                 raise exc
 
+    # Encoders that declare keyword-only ``edge_index``/``edge_weight`` can take
+    # the edge list directly, which avoids materialising, cloning and
+    # re-scanning a dense N x N adjacency that is ~0.02% non-zero for a batch of
+    # molecules.
+    kwonly = {
+        p.name
+        for p in sig.parameters.values()
+        if p.kind is inspect.Parameter.KEYWORD_ONLY
+    }
+    wants_sparse = {"edge_index", "edge_weight"}.issubset(kwonly)
+
     # otherwise prepare tensors as before
     device = _ref_device(encoder)
     x_t   = _to_tensor(getattr(g, "x", None), dtype=torch.float32, device=device)
@@ -120,7 +164,10 @@ def _encode_graph(encoder: torch.nn.Module, g: Any):
         adj_t = adj.to(device=device, dtype=torch.float32) if torch.is_tensor(adj) \
                 else _to_tensor(adj, dtype=torch.float32, device=device)
         if adj_t.ndim > 2: adj_t = adj_t.squeeze()
-        if adj_t.shape[0] == adj_t.shape[1]:
+        if adj_t.shape[0] == adj_t.shape[1] and not (wants_sparse and ei_t is not None):
+            # The clone is only to avoid mutating the caller's matrix. When the
+            # encoder takes an edge list the self-loops are added to that list
+            # instead, so a full copy of an N x N matrix is not needed.
             adj_t = adj_t.clone(); adj_t.fill_diagonal_(1.0)
     if x_t is None:
         x_t = _to_tensor(getattr(g, "feat", None), dtype=torch.float32, device=device)
@@ -139,9 +186,16 @@ def _encode_graph(encoder: torch.nn.Module, g: Any):
     if ei_t is None and adj_t is not None:
         idx = (adj_t > 0).nonzero(as_tuple=False).T
         ei_t = idx.to(dtype=torch.long, device=device)
-    if adj_t is None and ei_t is not None:
+    if adj_t is None and ei_t is not None and not wants_sparse:
         num_nodes = int(x_t.shape[0]) if x_t is not None else int(ei_t.max().item()+1)
         adj_t = _edge_index_to_dense(ei_t, num_nodes, device=device, add_self_loops=True)
+
+    # --- sparse call path, when the encoder accepts an edge list ---
+    if wants_sparse and x_t is not None and ei_t is not None:
+        ei_s, w_s = _sparse_inputs_with_self_loops(
+            ei_t, adj_t, int(x_t.shape[0]), device=device
+        )
+        return encoder(x_t, edge_index=ei_s, edge_weight=w_s)
 
     # --- call according to signature ---
     if "batch" in pset and batch_t is not None:

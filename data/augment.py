@@ -368,12 +368,17 @@ def _subgraph(g: GraphData, idx: List[int]) -> GraphData:
             else np.zeros((0, g.pos.shape[1]), dtype=np.float32)
         )
         return GraphData(x=x, edge_index=e, edge_attr=ea, pos=pos)
-    remap = {old: new for new, old in enumerate(idx)}
-    mask = np.isin(g.edge_index[0], idx) & np.isin(g.edge_index[1], idx)
-    e = g.edge_index[:, mask].copy()
-    for t in range(e.shape[1]):
-        e[0, t] = remap[int(e[0, t])]
-        e[1, t] = remap[int(e[1, t])]
+    # Relabel with a lookup table instead of a per-edge Python loop over a dict.
+    # ``lut`` matches ``{old: new for new, old in enumerate(idx)}`` including its
+    # handling of a repeated entry in ``idx`` (the last occurrence wins, because
+    # later writes overwrite earlier ones), and ``lut[...] >= 0`` is the same
+    # membership test as ``np.isin(..., idx)``.
+    idx_arr = np.asarray(idx, dtype=np.int64).reshape(-1)
+    lut = np.full(g.x.shape[0], -1, dtype=np.int64)
+    lut[idx_arr] = np.arange(idx_arr.shape[0], dtype=np.int64)
+    ends = lut[g.edge_index]
+    mask = (ends[0] >= 0) & (ends[1] >= 0)
+    e = ends[:, mask].astype(g.edge_index.dtype, copy=False)
     x = g.x[idx]
     ea = g.edge_attr[mask] if g.edge_attr is not None else None
     pos = g.pos[idx] if getattr(g, "pos", None) is not None else None

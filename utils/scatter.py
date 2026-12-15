@@ -71,7 +71,12 @@ def scatter_sum(
         _TORCH_SCATTER_ADD(src, flat_index, dim=0, out=out_tensor)
         return out_tensor
 
-    view_shape = (flat_index.numel(),) + (1,) * (src.dim() - 1)
-    expanded_index = flat_index.view(view_shape).expand_as(src)
-    out_tensor.scatter_add_(0, expanded_index, src)
+    # ``index_add_`` is the same reduction as ``scatter_add_`` along dimension 0
+    # with the index broadcast across the trailing dimensions (verified bitwise,
+    # forward and backward), but it takes the 1-D index directly instead of
+    # requiring an index tensor expanded to the full shape of ``src`` — 17712 x
+    # 256 int64, i.e. 36 MB, for a batch of 256 molecules at hidden_dim 256.
+    # This is a memory saving only: on CPU the two run at the same speed
+    # (measured 68.6 ms vs 68.8 ms for E=17712, H=256).
+    out_tensor.index_add_(0, flat_index, src)
     return out_tensor

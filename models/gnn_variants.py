@@ -387,15 +387,27 @@ class AttnReadout(nn.Module):
         if graph_ptr is None:
             attn = torch.softmax(score, dim=0).unsqueeze(-1)
             return torch.sum(attn * x, dim=0)
-        # batched graphs
-        num_graphs = int(graph_ptr.max().item()) + 1
-        out = []
-        for gid in range(num_graphs):
-            mask = (graph_ptr == gid)
-            s = score[mask]
-            a = torch.softmax(s, dim=0).unsqueeze(-1)
-            out.append(torch.sum(a * x[mask], dim=0, keepdim=True))
-        return torch.cat(out, dim=0)
+        # Batched graphs. NOTE: ``graph_ptr`` is used here as a per-node graph
+        # id (one entry per node), not as cumulative boundaries the way
+        # ``utils.pooling.global_mean_pool`` reads it.
+        #
+        # Vectorised segment softmax, replacing a per-graph Python loop that
+        # built a boolean mask over all N nodes for every graph in the batch
+        # (O(B*N) masking plus B separate softmax and sum kernels).
+        seg = graph_ptr.to(device=x.device, dtype=torch.long).reshape(-1)
+        num_graphs = int(seg.max().item()) + 1
+
+        # softmax within each graph, max-subtracted exactly as torch.softmax does
+        seg_max = score.new_full((num_graphs,), torch.finfo(score.dtype).min)
+        seg_max.scatter_reduce_(0, seg, score, reduce="amax", include_self=False)
+        weights = torch.exp(score - seg_max.index_select(0, seg))
+        denom = weights.new_zeros(num_graphs).index_add_(0, seg, weights)
+        attn = (weights / denom.index_select(0, seg)).unsqueeze(-1)
+
+        # Graph ids with no nodes keep an all-zero row, which is what the loop
+        # produced for an empty mask.
+        out = x.new_zeros((num_graphs, x.size(-1)))
+        return out.index_add_(0, seg, attn * x)
 
 
 class AttentiveFPEncoder(EncoderBase):
