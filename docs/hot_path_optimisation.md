@@ -56,25 +56,71 @@ a round trip through a quarter-gigabyte intermediate.
 
 ## Measured effect
 
-Best of two runs each, on an idle 4-thread CPU box, batch size 256 (8709 nodes,
-17712 edges), `hidden_dim=256`, `num_layers=4`. "Full step" is the real pipeline:
-collate -> `_build_graph_view` -> `_encode_graph` -> pool -> `backward`.
+### Across all 12 Tox21 assays
+
+Each assay selects a different subset of the 7831 Tox21 compounds (those with a
+non-null label for it), sampled here by striding the whole file rather than
+taking its head, so each gives a genuinely different molecular mix — 400
+molecules per assay, batch size 256, `hidden_dim=256`, `num_layers=4`, idle
+4-thread CPU box. "Full step" is the real pipeline: collate ->
+`_build_graph_view` -> `_encode_graph` -> pool -> `backward`. Times in ms.
+
+| Assay | nodes | `mpnn` | `gcn` | `gat` | `dmpnn` |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| NR-AR | 9007 | 1287 → 222 (5.8x) | 6112 → 172 (35.6x) | 5422 → 193 (28.1x) | 791 → 438 (1.8x) |
+| NR-AR-LBD | 9263 | 1340 → 181 (7.4x) | 6886 → 144 (47.7x) | 5952 → 137 (43.5x) | 639 → 478 (1.3x) |
+| NR-AhR | 9672 | 1163 → 191 (6.1x) | 7978 → 145 (54.9x) | 6202 → 138 (45.1x) | 726 → 470 (1.5x) |
+| NR-Aromatase | 9655 | 1550 → 247 (6.3x) | 7761 → 184 (42.2x) | 6957 → 144 (48.5x) | 721 → 504 (1.4x) |
+| NR-ER | 8882 | 1100 → 212 (5.2x) | 6621 → 162 (40.8x) | 5448 → 143 (38.1x) | 631 → 476 (1.3x) |
+| NR-ER-LBD | 8867 | 1024 → 206 (5.0x) | 5919 → 166 (35.7x) | 4829 → 197 (24.5x) | 647 → 561 (1.2x) |
+| NR-PPAR-gamma | 8179 | 897 → 128 (7.0x) | 4931 → 92 (53.9x) | 4124 → 121 (34.1x) | 544 → 455 (1.2x) |
+| SR-ARE | 8431 | 869 → 201 (4.3x) | 5265 → 152 (34.7x) | 4703 → 174 (27.0x) | 547 → 562 (0.97x) |
+| SR-ATAD5 | 9144 | 1082 → 227 (4.8x) | 5656 → 173 (32.7x) | 4217 → 147 (28.7x) | 514 → 477 (1.1x) |
+| SR-HSE | 8507 | 791 → 171 (4.6x) | 4894 → 146 (33.5x) | 3818 → 126 (30.3x) | 529 → 513 (1.0x) |
+| SR-MMP | 8450 | 919 → 166 (5.5x) | 4854 → 153 (31.8x) | 3985 → 145 (27.5x) | 592 → 492 (1.2x) |
+| SR-p53 | 9581 | 1539 → 203 (7.6x) | 6697 → 167 (40.0x) | 4455 → 155 (28.8x) | 544 → 532 (1.0x) |
+| **12 assays, total** | | **13.6 s → 2.4 s (5.8x)** | **73.6 s → 1.9 s (39.7x)** | **60.1 s → 1.8 s (33.1x)** | **7.4 s → 6.0 s (1.2x)** |
+
+Per-assay spread:
+
+| Backbone | min | median | max |
+| --- | ---: | ---: | ---: |
+| `gcn` | 31.8x | **40.1x** | 54.9x |
+| `gat` | 24.5x | **30.3x** | 48.5x |
+| `mpnn` | 4.3x | **5.8x** | 7.6x |
+| `dmpnn` | 0.97x | **1.20x** | 1.81x |
+
+`dmpnn` — the backbone of the published runs — gains least because it was
+already message-passing over an edge list; its gain comes from dropping the
+289 MB clone and the pooling loop.
+
+**The 0.97x for `dmpnn` on SR-ARE is measurement noise, not a regression.** The
+table above is best-of-two per cell; repeating that one cell 12 times each way
+gives old **median 489.2 ms (stdev 19.1)** against new **median 422.7 ms (stdev
+19.2)** — i.e. 1.16x faster, with the medians 3.5 standard deviations apart.
+Run-to-run spread on these measurements is around 4-5%, so single readings
+within a few percent of each other should not be read as a difference either
+way.
+
+### Component measurements
+
+Batch size 256 on NR-AR (8709 nodes, 17712 edges), best of two runs.
 
 | Measurement | Before | After | Speedup |
 | --- | ---: | ---: | ---: |
-| Full step, `gcn` | 5076.65 ms | 122.24 ms | **41.5x** |
-| Full step, `gat` | 3685.11 ms | 144.74 ms | **25.5x** |
-| Full step, `mpnn` | 843.40 ms | 165.74 ms | **5.1x** |
-| Full step, `dmpnn` | 472.64 ms | 371.12 ms | 1.3x |
 | `global_mean_pool` | 3.29 ms | 0.29 ms | 11.2x |
 | `AttnReadout.forward` | 15.42 ms | 2.87 ms | 5.4x |
-| `_subgraph` | 11.68 ms | 3.27 ms | 3.6x |
+| `_subgraph` | 11.68 ms | 3.14 ms | 3.7x |
 | `mask_subgraph` | 60.26 ms | 39.65 ms | 1.5x |
 | `GraphDataset.get_batch` | 47.66 ms | 47.50 ms | unchanged |
 
-`dmpnn` — the backbone of the published runs — gains least because it was
-already message-passing over an edge list; its 1.3x comes from dropping the
-289 MB clone and the pooling loop.
+### Not covered
+
+ESOL, the regression half of the published results, is fetched through DeepChem,
+which is not installed in this environment (the same missing dependency that
+skips `tests/data/test_moleculenet_dc.py`). The changes are dataset-independent
+— they touch batching, message passing and pooling, not anything Tox21-specific
+— but that is reasoning, not measurement, and ESOL is unmeasured here.
 
 ## Negative results
 
@@ -98,6 +144,17 @@ Each change was checked against the code it replaced before being kept.
   formulations agree to **5.7e-14 relative** across `mpnn`/`gcn`/`gat`, with and
   without isolated graphs. `AttnReadout` agrees to 8.9e-16, and its gradient to
   1.6e-15. They compute the same function.
+* **Checked on all 12 assays, not one.** Every check below was re-run per assay
+  on 400 real molecules each (4800 molecule instances in total, spanning the
+  whole file): the float64 identity for all three branches both via `adj` and
+  via `edge_index`, the float32 pipeline comparison through `_encode_graph`,
+  `get_batch`'s adjacency bitwise against `block_diag`, and pooling and
+  attentive readout against their loops. **Worst relative difference over every
+  assay and every check: 3.48e-07.** The per-assay mixes differ materially
+  (largest molecule 134 to 227 atoms), and between them they include single-atom
+  and edgeless species — the isolated-node case — plus aluminium compounds that
+  fail RDKit sanitisation and so exercise `get_batch`'s feature-dimension
+  padding path. Harness: `check_all_assays.py`.
 * **Float32 agreement is accumulation order, not error.** The largest float32
   gap is 3.1e-05 on MPNN outputs of magnitude 182 (1.7e-07 relative). Against a
   float64 reference the old and new float32 paths are *equally* distant
@@ -113,8 +170,18 @@ Each change was checked against the code it replaced before being kept.
   empty graphs, graph-ptr without a leading zero, rows past the final pointer,
   gaps in graph ids, one node per graph, edgeless molecules.
 
-Harnesses: `check_equiv.py`, `check_pipeline.py`, `bench_final.py` (scratch, not
-committed — they import the pre-change implementations by copy).
+Harnesses: `check_equiv.py`, `check_pipeline.py`, `check_all_assays.py`,
+`bench_final.py`, `bench_all_assays.py`, `bench_dmpnn_repeat.py` (scratch, not
+committed — they import the pre-change implementations by copy). The committed
+equivalents are `tests/test_hot_path_equivalence.py`, which pins the same
+behaviour on synthetic fixtures so it stays fast in CI.
+
+To reproduce a before/after comparison, restore the pre-change sources with
+`git checkout 82c7312~1 -- data models utils`, run the benchmark, then
+`git checkout HEAD -- data models utils`. (`git stash` is not enough once the
+work is committed — an early run of this comparison silently measured the new
+code twice because the stash was empty, which is why the baselines here were
+re-taken this way.)
 
 ## Test status
 
