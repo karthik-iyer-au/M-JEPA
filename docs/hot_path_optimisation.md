@@ -340,12 +340,11 @@ measurement, as no CUDA device was available.
 
 Harness: `bench_no_dense_adj.py`.
 
-## Determinism: an observed, unexplained, host-dependent effect
+## Determinism: a width-1 GEMV, found and fixed
 
-Found while verifying the above. **Not fixed, not reproducible, and — contrary
-to what an earlier revision of this document said — not shown to be a
-regression.** The correction is recorded here rather than quietly dropped,
-because the first conclusion was wrong for an instructive reason.
+Found while verifying the above, mis-diagnosed twice, and finally traced to a
+single mechanism. The whole trail is recorded here, including the two wrong
+turns, because the way the first conclusion failed is the instructive part.
 
 ### What was observed
 
@@ -359,7 +358,7 @@ The observations were sound, not another harness artefact: `GNNEncoder` contains
 no dropout at all, and every script called `.eval()`. (Compare the DMPNN trap
 above, which *was* an artefact.)
 
-### Why the "regression" claim was withdrawn
+### Wrong turn 1: the "regression" claim, withdrawn
 
 The original comparison was the sparse encoder at **2 of 20** trials against the
 dense one it replaced at **0 of 20**. That is not evidence of a difference. For
@@ -374,9 +373,9 @@ happens when call 0 differs from every later call, not when calls differ
 randomly — a comparison of a path against itself, with no code difference
 involved, showed the effect.
 
-### What the follow-up found
+### Wrong turn 2: chasing the rare event
 
-On a second host — same code, same commit — the effect is **absent**:
+On a second host — same code, same commit — the effect would not fire:
 
 | Test | Trials | Nondeterministic |
 | --- | ---: | ---: |
@@ -386,55 +385,127 @@ On a second host — same code, same commit — the effect is **absent**:
 | Fresh process per trial (per-process kernel selection) | 60 | 0 |
 | The original catching script, 10 fresh processes | 100 | 0 |
 | Instrumented capture of forward's inputs | 200 | 0 |
+| Thread counts 1/2/3/4/8, idle | 50 | 0 |
+| Thread counts 4/8, against a real competing torch process | 40 | 0 |
 
-**0 of 420.** Since `models/encoder.py` is unchanged between the two hosts, and
-an interleaved A/B of the old and new batch contracts on the same host shows no
-difference, the cause is environmental rather than in this code. The most likely
-candidates are a different physical CPU behind the shared host, a consequent
-difference in oneDNN kernel dispatch, or a noisy neighbour.
+**0 of 460.** Six hundred-odd trials bought no information, because the quantity
+being measured — "did two calls happen to be scheduled differently" — is a
+coin flip whose bias depends on the machine's load, and the machine was idle.
 
-Host fingerprint for whoever sees it next, so the two can be compared:
+### The discriminator
 
+The way out was to stop trying to *catch* nondeterminism and instead test a
+*deterministic consequence of the same mechanism*. If the cause is a reduction
+whose split depends on how many threads do the work, then running the same input
+at different thread counts must give different answers — every time, not one
+time in ten.
+
+It does, and only for `gat` (`diag_threadcount.py`):
+
+| Backbone | 1 vs 2 | 1 vs 4 | 1 vs 8 | widest |
+| --- | ---: | ---: | ---: | ---: |
+| gcn | 0 | 0 | 0 | 0 |
+| mpnn | 0 | 0 | 0 | 0 |
+| gat | 5.18e-08 | 5.18e-08 | 7.77e-08 | 7.767e-08 |
+
+That is a reproducible signal on an idle machine, available on every run.
+
+### Root cause
+
+Tracing intermediates at 1 versus 8 threads (`diag_pinpoint.py`), the first
+tensor that differs is **`att_src` in layer 0** — before any scatter, before the
+softmax, before any of the primitives previously suspected. All three
+`index_add_` variants are bit-identical between 1 and 8 threads in isolation;
+the earlier `index_add_` hypothesis was simply wrong.
+
+`att_src` is `nn.Linear(hidden, 1)`. A linear layer with **one** output column
+is a GEMV, not a GEMM. A GEMM is parallelised over output columns, so each
+dot-product reduction runs serially in one thread and sums in a fixed order. A
+GEMV has only one column, so the only axis left to parallelise is the reduction
+itself: the K dimension is split into one partial sum per thread and the
+partials are added at the end. **Change the thread count and the summation tree
+changes**, so the float32 rounding changes. Under scheduler variation the same
+thread count can still produce different partial boundaries, which is the 1-in-10
+event.
+
+Measured directly (`diag_gemv.py`, 1 vs 8 threads, same input):
+
+| Expression | 1 vs 8 threads |
+| --- | ---: |
+| `nn.Linear(256, 1)(h)` | 8.546e-08 |
+| `h @ w` where `w` is `[256, 1]` | 8.546e-08 |
+| `einsum('nd,d->n', h, w)` | 8.546e-08 |
+| `nn.Linear(256, 256)(h)` | **0** |
+| `(h * w).sum(-1)` | **0** |
+
+The three thread-dependent forms all dispatch to the same GEMV kernel. The
+row-sum does not: it is an elementwise multiply followed by a `sum` over the
+last dimension, which uses a fixed cascade order independent of thread count.
+
+This also explains why only `gat` was ever affected. `att_src`, `att_dst` and
+`AttnReadout.query` are the only width-1 projections in the codebase; every
+other `Linear` has a hidden-sized output and is a GEMM.
+
+### The fix
+
+Both sites now compute the width-1 projection as a row-sum against the same
+parameter, leaving the `nn.Linear` / `nn.Parameter` objects untouched so
+existing checkpoints load unchanged:
+
+```python
+# models/encoder.py — GATLayer
+a_src = (h * self.att_src.weight.view(-1)).sum(-1)
+a_dst = (h * self.att_dst.weight.view(-1)).sum(-1)
+
+# models/gnn_variants.py — AttnReadout
+score = (g * self.query).sum(-1)
 ```
-torch 2.11.0+cpu, OpenMP 201511, Intel MKL-DNN v3.10.2, ATen parallel: OpenMP
-Intel(R) Xeon(R) Processor @ 2.10GHz
-avx512f avx512dq avx512bw avx512vl avx512_bf16 avx512_fp16 avx_vnni fma
-```
 
-### What was ruled out
+Verified (`check_gemv_fix.py`):
+
+* **Thread-stable.** `gat`, `gcn`, `mpnn` and `AttnReadout` all report
+  `0.000e+00` across thread counts 1/2/4/8, where `gat` previously reported
+  7.767e-08.
+* **Checkpoint-compatible.** `att_src.weight` keeps shape `(1, H)`, the module
+  is still an `nn.Linear(in=H, out=1)`, and a strict `load_state_dict` of a
+  pre-fix checkpoint reports "All keys matched successfully".
+* **Gradients intact.** Both attention parameters receive non-zero gradients.
+* **Equivalent, not more accurate.** Against a float64 reference the old path
+  sits 1.574e-07 away and the new one 1.596e-07 — the old path is marginally
+  *closer*. This buys reproducibility, not precision, and it would be dishonest
+  to present it as an accuracy improvement.
+
+The ten-dataset equivalence sweep and both bitwise proofs above were re-run
+after the change and are unaffected (worst 5.90e-07 against the pre-optimisation
+dense path; 0.00e+00 for the dense-adjacency removal).
+
+### What was ruled out along the way
 
 * Not the pooling: deterministic over 200 repeats on a fixed input.
-* Not a single primitive: `index_add_` (1-D and 2-D) and `scatter_reduce_` with
-  `amax` are each deterministic in isolation at these sizes, and
+* Not `index_add_` or `scatter_reduce_`: each is bit-identical between 1 and 8
+  threads in isolation at these sizes, and
   `torch.use_deterministic_algorithms(True)` flags nothing in any branch.
-* Not the GAT maths: a hand-traced copy of the loop was deterministic over 40
-  trials x 5 repeats.
 * Not the dense adjacency: removing it changed nothing either way.
 * A destination-sort fix was tried and **not committed** — the event never
-  triggered during that test, so there is no evidence it works, and an
-  unverified fix is worse than a documented defect.
+  triggered during that test, so there was no evidence it worked, and an
+  unverified fix is worse than a documented defect. The real fix is one line in
+  a different place.
 
-### What was done instead
+### The detector, kept
 
-`utils/determinism.py` provides `bitwise_stability(fn, repeats)`, so the next
-occurrence is *detected* rather than discovered afterwards. It reports the worst
-relative difference, the first repeat that differed, and a `warmup_signature`
-flag that distinguishes "call 0 is the odd one out", which means one-time kernel
-selection or a first-touch allocation and would be hidden by a warm-up call,
-from later calls disagreeing among themselves, which is a genuine race. That
-distinction is the diagnostic this investigation lacked.
+`utils/determinism.py` provides `bitwise_stability(fn, repeats)`, written during
+the investigation and kept now that it has a known positive to detect. It
+reports the worst relative difference, the first repeat that differed, and a
+`warmup_signature` flag that distinguishes "call 0 is the odd one out", which
+means one-time kernel selection or a first-touch allocation and would be hidden
+by a warm-up call, from later calls disagreeing among themselves, which is a
+genuine race.
 
-Run it on the real hardware before trusting an evaluation's numbers; it is not
-wired into the pipeline, and `tests/test_determinism_check.py` tests the checker
-rather than asserting any encoder is deterministic — an assertion like that
-would make CI fail intermittently on precisely the behaviour being measured.
-
-Practical position for the reproduction run: `gat` has been seen to be
-non-reproducible at the 5e-06 level on one host and cannot be *guaranteed*
-bitwise on multi-threaded CPU. A metric such as AUROC will not move at that
-magnitude, so reported numbers are very unlikely to be affected, but a
-determinism-critical evaluation should check with `bitwise_stability` and, if it
-fires, pin `torch.set_num_threads(1)`.
+It is not wired into the pipeline, and `tests/test_determinism_check.py` tests
+the checker rather than asserting any encoder is deterministic — an assertion
+like that would make CI fail intermittently on precisely the behaviour being
+measured. For a quick check on new hardware, the thread-count sweep is the
+stronger tool: it is deterministic where repeat-trials are a lottery.
 
 ## Negative results
 

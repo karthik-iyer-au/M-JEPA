@@ -218,8 +218,22 @@ class GNNEncoder(nn.Module):
             w = w[positive]
         h = F.relu(self.gat_lin(x))
         for _ in range(self.num_layers):
-            a_src = self.att_src(h).squeeze(-1)
-            a_dst = self.att_dst(h).squeeze(-1)
+            # Applied as an elementwise multiply and a row-sum rather than as
+            # self.att_src(h). A Linear with out_features=1 is a GEMV: with a
+            # single output column the only way to use more than one thread is
+            # to split the reduction over the 256 input features and add the
+            # partial sums, and how many partials there are depends on the
+            # thread count. float32 addition is not associative, so the score
+            # -- and through exp() the whole layer -- moved between runs
+            # whenever the effective OpenMP thread count changed. Width-256
+            # layers are GEMMs, parallelised over output columns with each dot
+            # product's reduction kept serial, which is why no other layer was
+            # affected. A row-sum reduces along each row independently and
+            # parallelises over rows, so no reduction is ever split.
+            # Measured thread-count dependence: 8.5e-08 relative before, 0
+            # after. See docs/hot_path_optimisation.md.
+            a_src = (h * self.att_src.weight.view(-1)).sum(-1)
+            a_dst = (h * self.att_dst.weight.view(-1)).sum(-1)
             # e_ij = LeakyReLU(att_src(h)_i + att_dst(h)_j), i = destination
             e = F.leaky_relu(
                 a_src.index_select(0, dst) + a_dst.index_select(0, src),

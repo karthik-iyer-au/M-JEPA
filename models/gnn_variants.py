@@ -383,7 +383,13 @@ class AttnReadout(nn.Module):
     def forward(self, x: torch.Tensor, graph_ptr: torch.Tensor | None) -> torch.Tensor:
         # Simple global attention: α_i ∝ softmax( (tanh(Wx_i) · q) )
         g = self.gate(x)  # [N, D]
-        score = torch.matmul(g, self.query)  # [N]
+        # Row-sum rather than matmul against a 1-D parameter: that is a GEMV,
+        # whose reduction over D is split by the OpenMP thread count, so the
+        # score moved between runs when the effective count changed. Summing
+        # along each row instead parallelises over rows and splits no
+        # reduction. Same arithmetic, stable order. See
+        # docs/hot_path_optimisation.md.
+        score = (g * self.query).sum(-1)  # [N]
         if graph_ptr is None:
             attn = torch.softmax(score, dim=0).unsqueeze(-1)
             return torch.sum(attn * x, dim=0)
