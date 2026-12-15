@@ -21,9 +21,25 @@ reachable from the repository. The audit behind that statement:
 
 The weights are gone. A reproduction run is the only way to get them back.
 
-What W&B *does* still hold is the thing that makes a reproduction worth paying
-for: 16,210 runs with their resolved configs and per-assay summary metrics. See
-*What cannot be pinned*.
+What W&B *does* still hold changes what a reproduction has to cover. Verified
+by downloading them from run `tox21-hybrid-64dad328`:
+
+- **`config.yaml`, 11,096 bytes** — the fully resolved run config, which is the
+  22 values `pin` reports as unpinnable (see below).
+- **`tox21/tox21_<assay>_scores.csv`** — per-molecule test predictions
+  (`graph_id, assay, true_label, ensemble_logit, ensemble_probability`); 727
+  molecules for NR-AR, one file per assay.
+- **`tox21/tox21_<assay>_scores_by_seed.csv`** and
+  `tox21/tox21_<assay>_reliability_bins.json` — the same per seed, plus the
+  calibration bins.
+- `wandb-metadata.json`, `output.log`, and 16,210 runs' summary metrics.
+
+So anything computed *from predictions* — ROC/PR, Brier, ECE, reliability
+curves, the per-assay tables — is recomputable from the archive without
+retraining. Only work that needs the weights themselves (Integrated Gradients
+and the motif coherence built on it, any new molecule, any new split) requires a
+run. Worth deciding which of those the resubmission actually needs before paying
+for GPU time.
 
 ## The commands
 
@@ -38,8 +54,10 @@ PYTHONPATH=. python -m tools.archive.roundtrip \
 # 3. Does W&B hold the weights? (it does not; this measures it)
 PYTHONPATH=. python -m tools.archive.wandb_export --verdict
 
-# 4. Copy the run record out of W&B while the account is still reachable.
-PYTHONPATH=. python -m tools.archive.wandb_export --out /data/mjepa/archive/wandb
+# 4. Copy the run record out of W&B while the account is still reachable,
+#    including one run's config and per-molecule score CSVs.
+PYTHONPATH=. python -m tools.archive.wandb_export \
+    --out /data/mjepa/archive/wandb --download tox21-hybrid-64dad328
 
 # 5. Is an existing archive still intact?
 PYTHONPATH=. python -c "
@@ -133,6 +151,10 @@ Only the last costs GPU money.
    <https://doi.org/10.1021/acs.jcim.6c00828> against the exported
    `summaryMetrics`. Until this is done, "reproduce the paper" has no target
    config. *Not yet done.*
+2b. **Decide what actually needs a rerun.** Metrics, calibration and the
+   per-assay tables can be recomputed from the downloaded per-molecule scores.
+   Only attribution work (IG, motif coherence) and anything on new molecules or
+   splits needs the weights.
 3. **Pin** (command 1) with that run's config supplied via `extra_env`, and
    check `unpinnable` is empty.
 4. **Prove the archive works on the GPU box** (command 2), with the real
@@ -253,7 +275,7 @@ Archive locally first, then transfer with a tool that holds the credentials.
 PYTHONPATH=. python -m pytest tests/tools -o addopts="" -q
 ```
 
-52 tests. Most are negative controls: a flipped bit, a truncated file, an
+55 tests. Most are negative controls: a flipped bit, a truncated file, an
 altered weight with a corrected file hash, a dropped state-dict key, an empty
 encoder state, a width mismatch the forgiving loader accepts, a `/tmp` archive
 root, a path traversal, an unknown schema version, an unknown `result_class`.

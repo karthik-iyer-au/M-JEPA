@@ -507,3 +507,78 @@ def test_weight_suffix_matcher_catches_real_checkpoint_names():
         assert _WEIGHT_RE.search(name), name
     for name in ("config.yaml", "output.log", "artifact/123/wandb_manifest.json", "scores.csv"):
         assert not _WEIGHT_RE.search(name), name
+
+
+def test_download_run_files_hashes_what_it_writes(monkeypatch, tmp_path):
+    """Downloads must be verifiable the same way a checkpoint is."""
+
+    from tools.archive import wandb_export
+
+    source = tmp_path / "served" / "config.yaml"
+    source.parent.mkdir()
+    source.write_text("gnn_type:\n    value: dmpnn\n", encoding="utf-8")
+
+    monkeypatch.setattr(
+        wandb_export,
+        "graphql",
+        lambda *_a, **_k: {
+            "project": {
+                "run": {
+                    "displayName": "r",
+                    "files": {
+                        "edges": [
+                            {
+                                "node": {
+                                    "name": "config.yaml",
+                                    "sizeBytes": source.stat().st_size,
+                                    "directUrl": source.as_uri(),
+                                }
+                            },
+                            # Filtered out: not in the prefix list.
+                            {"node": {"name": "output.log", "sizeBytes": 10, "directUrl": "x"}},
+                        ]
+                    },
+                }
+            }
+        },
+    )
+
+    records = wandb_export.download_run_files(
+        "ent", "proj", "r", tmp_path / "out", max_bytes=10_000
+    )
+    assert [r["file"] for r in records] == ["config.yaml"]
+    written = tmp_path / "out" / "r" / "config.yaml"
+    assert written.read_text(encoding="utf-8") == source.read_text(encoding="utf-8")
+    assert records[0]["sha256"] == sha256_file(written)
+
+
+def test_download_respects_the_byte_budget(monkeypatch, tmp_path):
+    from tools.archive import wandb_export
+
+    monkeypatch.setattr(
+        wandb_export,
+        "graphql",
+        lambda *_a, **_k: {
+            "project": {
+                "run": {
+                    "displayName": "r",
+                    "files": {
+                        "edges": [
+                            {"node": {"name": "config.yaml", "sizeBytes": 10**9, "directUrl": "x"}}
+                        ]
+                    },
+                }
+            }
+        },
+    )
+    records = wandb_export.download_run_files("e", "p", "r", tmp_path, max_bytes=1024)
+    assert records[0]["skipped"] == "byte budget exhausted"
+    assert not (tmp_path / "r" / "config.yaml").exists()
+
+
+def test_download_raises_for_a_missing_run(monkeypatch, tmp_path):
+    from tools.archive import wandb_export
+
+    monkeypatch.setattr(wandb_export, "graphql", lambda *_a, **_k: {"project": {"run": None}})
+    with pytest.raises(wandb_export.WandbError, match="not found"):
+        wandb_export.download_run_files("e", "p", "ghost", tmp_path)

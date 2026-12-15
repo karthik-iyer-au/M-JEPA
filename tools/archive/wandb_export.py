@@ -49,6 +49,8 @@ from tools.archive.storage import sha256_file
 __all__ = [
     "WEIGHT_SUFFIXES",
     "WandbError",
+    "DEFAULT_DOWNLOAD_PREFIXES",
+    "download_run_files",
     "export",
     "graphql",
     "main",
@@ -218,6 +220,80 @@ def weights_verdict(
     }
 
 
+_RUN_FILES = """
+query($e:String!,$p:String!,$r:String!,$names:[String!]){
+  project(name:$p, entityName:$e){
+    run(name:$r){
+      displayName
+      files(first:500, names:$names){ edges{ node{ name sizeBytes directUrl } } }
+    }
+  }
+}
+"""
+
+# Files worth pulling out of a run. ``config.yaml`` is the resolved
+# hyperparameters; the ``tox21/`` CSVs are per-molecule predictions, which make
+# metric and calibration analyses recomputable without the weights.
+DEFAULT_DOWNLOAD_PREFIXES = ("config.yaml", "wandb-metadata.json", "tox21/")
+
+
+def download_run_files(
+    entity: str,
+    project: str,
+    run_name: str,
+    out_dir: str | Path,
+    *,
+    prefixes: tuple[str, ...] = DEFAULT_DOWNLOAD_PREFIXES,
+    max_bytes: int = 64 * 1024 * 1024,
+) -> list[dict[str, Any]]:
+    """Fetch a run's stored files and hash what lands.
+
+    Returns one record per file with its path, byte count and SHA-256, so the
+    download can be verified later the same way a checkpoint is.
+    """
+
+    data = graphql(_RUN_FILES, {"e": entity, "p": project, "r": run_name, "names": None})
+    run = data["project"]["run"]
+    if run is None:
+        raise WandbError(f"run {run_name!r} not found in {entity}/{project}")
+
+    target = Path(out_dir) / run_name
+    records: list[dict[str, Any]] = []
+    budget = max_bytes
+    for edge in run["files"]["edges"]:
+        node = edge["node"]
+        name = node["name"]
+        if not any(name == p or name.startswith(p) for p in prefixes):
+            continue
+        size = int(node.get("sizeBytes") or 0)
+        if size > budget:
+            records.append({"file": name, "skipped": "byte budget exhausted", "bytes": size})
+            continue
+        url = node.get("directUrl")
+        if not url:
+            records.append({"file": name, "skipped": "no download url", "bytes": size})
+            continue
+        dest = target / name
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            with urllib.request.urlopen(url, timeout=120) as response:
+                payload = response.read()
+        except (urllib.error.HTTPError, urllib.error.URLError) as exc:
+            records.append({"file": name, "error": str(exc), "bytes": size})
+            continue
+        dest.write_bytes(payload)
+        budget -= len(payload)
+        records.append(
+            {
+                "file": name,
+                "bytes": len(payload),
+                "sha256": sha256_file(dest),
+                "path": str(dest.relative_to(Path(out_dir))),
+            }
+        )
+    return records
+
+
 _SWEEP = """
 query($e:String!,$p:String!,$s:String!){
   project(name:$p, entityName:$e){
@@ -248,6 +324,7 @@ def export(
     event_name: str = "push",
     max_runs: int = 200,
     include_verdict: bool = True,
+    download_runs: tuple[str, ...] = (),
 ) -> dict[str, Any]:
     """Pull sweeps, recent runs and the weights verdict into ``out_dir``."""
 
@@ -288,6 +365,15 @@ def export(
         except WandbError as exc:
             payload["errors"].append({"verdict_error": str(exc)})
 
+    downloads: dict[str, Any] = {}
+    for run_name in download_runs:
+        try:
+            downloads[run_name] = download_run_files(entity, project, run_name, out / "files")
+        except WandbError as exc:
+            payload["errors"].append({"download": run_name, "error": str(exc)})
+    if download_runs:
+        payload["downloads"] = downloads
+
     export_path = out / "wandb_export.json"
     export_path.write_text(
         json.dumps(payload, indent=2, sort_keys=True, default=str), encoding="utf-8"
@@ -308,7 +394,18 @@ def export(
                 role="run_record",
                 file_sha256=sha256_file(export_path),
                 bytes=export_path.stat().st_size,
-            )
+            ),
+            *[
+                ArtifactRecord(
+                    path=f"files/{record['path']}",
+                    role="run_file",
+                    file_sha256=record["sha256"],
+                    bytes=record["bytes"],
+                )
+                for records in payload.get("downloads", {}).values()
+                for record in records
+                if "sha256" in record
+            ],
         ],
         metrics={
             "project_run_count": payload["project"].get("runCount"),
@@ -342,6 +439,13 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--event", default="push", choices=["push", "workflow_dispatch"])
     parser.add_argument("--max-runs", type=int, default=200)
+    parser.add_argument(
+        "--download",
+        action="append",
+        default=[],
+        metavar="RUN",
+        help="also download this run's config.yaml, metadata and tox21 score CSVs; repeatable",
+    )
     args = parser.parse_args(argv)
 
     target = sweep_targets(args.event)
@@ -370,7 +474,12 @@ def main(argv: list[str] | None = None) -> int:
     if not args.out:
         parser.error("--out is required unless --verdict is given")
 
-    payload = export(args.out, event_name=args.event, max_runs=args.max_runs)
+    payload = export(
+        args.out,
+        event_name=args.event,
+        max_runs=args.max_runs,
+        download_runs=tuple(args.download),
+    )
     print(f"project runs   : {payload['project'].get('runCount')}")
     print(f"runs exported  : {payload['n_runs_exported']}")
     for sweep_id, sweep in payload["sweeps"].items():
@@ -378,6 +487,11 @@ def main(argv: list[str] | None = None) -> int:
     verdict = payload.get("weights_verdict", {})
     if verdict:
         print(f"weight files   : {verdict['total_weight_files_found']}")
+    for run_name, records in payload.get("downloads", {}).items():
+        got = [r for r in records if "sha256" in r]
+        print(f"  downloaded {len(got)} file(s) from {run_name}")
+        for record in got:
+            print(f"    {record['file']}  {record['bytes']} B  {record['sha256'][:16]}")
     if payload["errors"]:
         print("errors:")
         for err in payload["errors"]:
