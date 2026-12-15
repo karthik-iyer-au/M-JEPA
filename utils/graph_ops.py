@@ -171,7 +171,12 @@ def _encode_graph(encoder: torch.nn.Module, g: Any):
             adj_t = adj_t.clone(); adj_t.fill_diagonal_(1.0)
     if x_t is None:
         x_t = _to_tensor(getattr(g, "feat", None), dtype=torch.float32, device=device)
-    if (x_t is None or adj_t is None) and hasattr(g, "to_tensors"):
+    # Only fall back to ``to_tensors`` for the dense adjacency when something
+    # will actually read it. A ``GraphData`` carrying an edge list would
+    # otherwise build an N x N matrix here (289 MB for a batch of 256
+    # molecules) that the sparse call path never touches.
+    needs_dense_adj = not (wants_sparse and ei_t is not None)
+    if (x_t is None or (adj_t is None and needs_dense_adj)) and hasattr(g, "to_tensors"):
         try:
             tensors = g.to_tensors()
         except Exception:

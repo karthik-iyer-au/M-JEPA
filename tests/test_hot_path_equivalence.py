@@ -399,3 +399,151 @@ def test_scatter_sum_matches_the_expanded_scatter_add(shape):
         want.scatter_add_(0, index.view(view).expand_as(src), src)
 
     assert torch.equal(got, want)
+
+
+# ------------------------------------------- dropping the dense batch adjacency
+
+
+def _toy_dataset(n_graphs: int = 5):
+    """A small GraphDataset with varied sizes, incl. an edgeless graph."""
+    from data.mdataset import GraphDataset
+
+    rng = np.random.default_rng(0)
+    graphs = []
+    for i in range(n_graphs):
+        n = 3 + i
+        if i == 2:  # an edgeless graph, the isolated-node case
+            edges = np.zeros((2, 0), dtype=np.int64)
+        else:
+            src = rng.integers(0, n, size=2 * n)
+            dst = rng.integers(0, n, size=2 * n)
+            keep = src != dst  # self-loops are added by the encode path
+            edges = np.stack([src[keep], dst[keep]]).astype(np.int64)
+            edges = np.concatenate([edges, edges[::-1]], axis=1)  # both directions
+        graphs.append(
+            GraphData(
+                x=rng.standard_normal((n, 3)).astype(np.float32),
+                edge_index=edges,
+            )
+        )
+    return GraphDataset(graphs=graphs, labels=np.zeros(n_graphs, dtype=np.float32))
+
+
+def test_get_batch_without_dense_adj_returns_none_not_an_empty_tensor():
+    """``None`` means "not provided"; an empty tensor means "no edges".
+
+    Returning an empty tensor would let the encode path treat the batch as
+    edgeless and silently produce embeddings for a graph with no bonds.
+    """
+    ds = _toy_dataset()
+    idx = [0, 1, 2, 3]
+    x_dense, adj, ptr_dense, lab_dense = ds.get_batch(idx)
+    x_sparse, none_adj, ptr_sparse, lab_sparse = ds.get_batch(idx, dense_adj=False)
+
+    assert none_adj is None
+    assert adj is not None and adj.shape == (x_dense.size(0), x_dense.size(0))
+    assert torch.equal(x_dense, x_sparse)
+    assert torch.equal(ptr_dense, ptr_sparse)
+    assert torch.equal(lab_dense, lab_sparse)
+
+
+@pytest.mark.parametrize("gnn_type", ["mpnn", "gcn", "gat"])
+def test_dropping_the_dense_adjacency_is_bitwise_identical(gnn_type):
+    """The encoders see the same edge list either way, so nothing may change."""
+    from training.supervised import (
+        _GraphBatchCollator,
+        _build_graph_view,
+        _move_batch_to_device,
+    )
+    from utils.graph_ops import _encode_graph
+
+    ds = _toy_dataset()
+    idx = list(range(len(ds.graphs)))
+    torch.manual_seed(0)
+    enc = GNNEncoder(input_dim=3, hidden_dim=8, num_layers=2, gnn_type=gnn_type).eval()
+
+    outs = []
+    for dense in (True, False):
+        batch = _GraphBatchCollator(ds, task_type="regression", dense_adj=dense)(idx)
+        assert (batch[1] is not None) is dense
+        moved = _move_batch_to_device(batch, torch.device("cpu"), False)
+        view = _build_graph_view(moved[0], moved[1], moved[2], moved[4])
+        with torch.no_grad():
+            outs.append(_encode_graph(enc, view))
+
+    assert torch.equal(outs[0], outs[1])
+
+
+def test_collator_defaults_to_skipping_the_dense_adjacency():
+    from training.supervised import _GraphBatchCollator
+
+    ds = _toy_dataset()
+    assert _GraphBatchCollator(ds, task_type="regression")(list(range(3)))[1] is None
+    forced = _GraphBatchCollator(ds, task_type="regression", dense_adj=True)
+    assert forced(list(range(3)))[1] is not None
+
+
+def test_collator_keeps_the_dense_adjacency_for_datasets_without_the_flag():
+    """A dataset whose ``get_batch`` predates the keyword must still work."""
+    from training.supervised import _GraphBatchCollator
+
+    inner = _toy_dataset()
+
+    class LegacyDataset:
+        graphs = inner.graphs
+        labels = inner.labels
+
+        def get_batch(self, indices):  # no dense_adj keyword
+            return inner.get_batch(indices)
+
+    collator = _GraphBatchCollator(LegacyDataset(), task_type="regression")
+    assert collator.dense_adj is True
+    assert collator(list(range(3)))[1] is not None
+
+
+def test_collator_raises_when_a_batch_has_neither_representation():
+    from training.supervised import _GraphBatchCollator
+
+    inner = _toy_dataset()
+
+    class NoEdgeIndex:
+        graphs = inner.graphs
+        labels = inner.labels
+
+        def get_batch(self, indices, *, dense_adj=True):
+            x, _adj, ptr, lab = inner.get_batch(indices, dense_adj=False)
+            return x, None, ptr, lab, {"edge_index": None}
+
+    with pytest.raises(ValueError, match="neither a dense adjacency nor an edge_index"):
+        _GraphBatchCollator(NoEdgeIndex(), task_type="regression")(list(range(3)))
+
+
+def test_build_graph_view_raises_rather_than_inventing_an_edgeless_batch():
+    from training.supervised import _build_graph_view
+
+    with pytest.raises(ValueError, match="neither a dense adjacency nor an"):
+        _build_graph_view(torch.zeros(4, 3), None, torch.tensor([0, 4]), {})
+
+    # An explicitly edgeless batch is legitimate and must still be accepted.
+    view = _build_graph_view(
+        torch.zeros(4, 3),
+        None,
+        torch.tensor([0, 4]),
+        {"edge_index": torch.zeros((2, 0), dtype=torch.long)},
+    )
+    assert view.edge_index.shape == (2, 0)
+    assert view.adj is None
+
+
+def test_move_batch_to_device_passes_an_absent_adjacency_through():
+    from training.supervised import _move_batch_to_device
+
+    batch = (
+        torch.zeros(4, 3),
+        None,
+        torch.tensor([0, 4]),
+        None,
+        {"edge_index": torch.zeros((2, 0), dtype=torch.long)},
+    )
+    moved = _move_batch_to_device(batch, torch.device("cpu"), False)
+    assert moved[1] is None

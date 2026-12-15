@@ -2334,6 +2334,43 @@ def cmd_finetune(args: argparse.Namespace) -> None:
     logger.info("[finetune] completed %d Tox21 assays", len(label_columns))
 
 
+def _batch_edge_index(dataset, batch_indices: List[int]) -> Optional[np.ndarray]:
+    """Offset edge list for a batch, equal to the dense adjacency's ``nonzero()``.
+
+    Returns ``None`` when the dataset cannot supply per-graph edge lists, in
+    which case the caller keeps the dense path.
+
+    The ordering matters. ``adj.nonzero()`` yields indices row-major, i.e.
+    sorted by row and then column, whereas concatenating per-graph edge lists
+    yields them in graph order. Message passing accumulates in edge order, so a
+    different order would shift float32 results by rounding. Sorting here makes
+    the result bit-for-bit identical to the matrix this replaces rather than
+    merely equivalent.
+    """
+
+    graphs = getattr(dataset, "graphs", None)
+    if graphs is None:
+        return None
+
+    blocks: List[np.ndarray] = []
+    node_offset = 0
+    for idx in batch_indices:
+        g_single = graphs[idx]
+        try:
+            x_i, ei_i = g_single.to_sparse_tensors()
+        except (AttributeError, TypeError):
+            return None
+        ei_np = ei_i.detach().cpu().numpy().astype(np.int64, copy=False)
+        if ei_np.size:
+            blocks.append(ei_np.reshape(2, -1) + node_offset)
+        node_offset += int(x_i.shape[0])
+
+    if not blocks:
+        return np.zeros((2, 0), dtype=np.int64)
+    edges = np.concatenate(blocks, axis=1)
+    return edges[:, np.lexsort((edges[1], edges[0]))]
+
+
 def cmd_evaluate(args: argparse.Namespace) -> None:
     """Evaluate a pretrained encoder by training a linear probe across seeds."""
     logger.info("Starting evaluate with args: %s", args)
@@ -2657,7 +2694,16 @@ def evaluate_finetuned_head(
 
     for start in range(0, len(dataset), args.batch_size):
         batch_indices = list(range(start, min(start + args.batch_size, len(dataset))))
-        batch_x, batch_adj, batch_ptr, batch_labels = dataset.get_batch(batch_indices)
+        # This path only ever needed the edge list: it used to build the dense
+        # block-diagonal adjacency (289 MB for 256 Tox21 molecules), move it to
+        # the device, then call .nonzero() on it to recover the very edge list
+        # the dataset already held. Take the edge list straight from the graphs
+        # when we can, and skip the matrix entirely.
+        batch_edge_np = _batch_edge_index(dataset, batch_indices)
+        batch_x, batch_adj, batch_ptr, batch_labels = dataset.get_batch(
+            batch_indices,
+            **({"dense_adj": False} if batch_edge_np is not None else {}),
+        )
 
         batch_pos_np = None
         if hasattr(dataset, "graphs"):
@@ -2674,7 +2720,8 @@ def evaluate_finetuned_head(
                 batch_pos_np = np.concatenate(pos_blocks, axis=0)
 
         batch_x = batch_x.to(device, non_blocking=True)
-        batch_adj = batch_adj.to(device, non_blocking=True)
+        if batch_adj is not None:
+            batch_adj = batch_adj.to(device, non_blocking=True)
         # batch_ptr may be None; when present, pooling indices should be long
         batch_ptr = (
             batch_ptr.to(device, non_blocking=True).long()
@@ -2683,7 +2730,15 @@ def evaluate_finetuned_head(
         )
 
         with torch.no_grad():
-            edge_idx = batch_adj.nonzero().T.detach().cpu().numpy()
+            if batch_edge_np is not None:
+                edge_idx = batch_edge_np
+            elif batch_adj is not None:
+                edge_idx = batch_adj.nonzero().T.detach().cpu().numpy()
+            else:
+                raise ValueError(
+                    "Batch has neither a dense adjacency nor an edge list; "
+                    "cannot build a graph for prediction."
+                )
             if edge_idx.size == 0:
                 edge_idx = np.zeros((2, 0), dtype=np.int64)
             g = GraphData(

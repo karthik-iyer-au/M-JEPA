@@ -913,12 +913,16 @@ def _predict_logits_probs_in_chunks(
 
     def _batch_to_graph(
         batch_x: torch.Tensor,
-        batch_adj: torch.Tensor,
+        batch_adj: Optional[torch.Tensor],
         batch_ptr: torch.Tensor,
         extras: Dict[str, Any],
     ) -> SimpleNamespace:
         batch_x = batch_x.to(device_t)
-        batch_adj = batch_adj.to(device_t)
+        # ``batch_adj`` is ``None`` when the collator skipped the dense
+        # block-diagonal adjacency; ``_encode_graph`` works from ``edge_index``
+        # and rebuilds a dense matrix for the encoders that still need one.
+        if batch_adj is not None:
+            batch_adj = batch_adj.to(device_t)
         batch_ptr = batch_ptr.to(device_t)
 
         def _to_device_tensor(value: Any, dtype: Optional[torch.dtype] = None):
@@ -932,6 +936,14 @@ def _predict_logits_probs_in_chunks(
         edge_index = _to_device_tensor(extras.get("edge_index"), dtype=torch.long)
         edge_attr = _to_device_tensor(extras.get("edge_attr"), dtype=torch.float32)
         pos = _to_device_tensor(extras.get("pos"), dtype=torch.float32)
+
+        if batch_adj is None and edge_index is None:
+            # With neither representation the encoder would silently receive an
+            # edgeless batch and return plausible, wrong predictions.
+            raise ValueError(
+                "Batch has neither a dense adjacency nor an edge_index; "
+                "cannot build a graph view for prediction."
+            )
 
         if batch_ptr.numel() >= 2:
             sizes = (batch_ptr[1:] - batch_ptr[:-1]).to(torch.long)

@@ -820,8 +820,8 @@ class GraphDataset:
         self.smiles = None
 
     def get_batch(
-        self, indices: List[int]
-    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor]]: # type: ignore
+        self, indices: List[int], *, dense_adj: bool = True
+    ) -> Tuple[torch.Tensor, Optional[torch.Tensor], torch.Tensor, Optional[torch.Tensor]]: # type: ignore
         """Construct a mini-batch of graphs.
 
         Graphs are combined by block-diagonal stacking of their adjacency
@@ -829,10 +829,23 @@ class GraphDataset:
 
         Args:
             indices: Indices of graphs to include in the batch.
+            dense_adj: When ``False``, skip building the block-diagonal
+                adjacency and return ``None`` in its place. A batch of 256
+                molecules needs a 8709 x 8709 float32 matrix that is 0.02%
+                non-zero -- 289 MB to allocate, fill and move to the device
+                every step. Callers that supply an ``edge_index`` instead (see
+                :class:`training.supervised._GraphBatchCollator`) do not need
+                it. ``None`` rather than an empty tensor is deliberate: an
+                empty adjacency reads as "a batch with no edges" to
+                ``_build_graph_view`` and ``_encode_graph``, which would
+                silently produce embeddings for an edgeless graph, whereas
+                ``None`` reads as "not provided" and makes them rebuild the
+                dense form or raise.
 
         Returns:
             batch_x: Tensor of shape (sum_i N_i, F) containing all node features.
-            batch_adj: Dense block-diagonal adjacency matrix.
+            batch_adj: Dense block-diagonal adjacency matrix, or ``None`` when
+                ``dense_adj`` is ``False``.
             batch_ptr: Tensor marking graph boundaries within the batch.
             batch_labels: Labels tensor if dataset is labelled, else ``None``.
         """
@@ -856,13 +869,21 @@ class GraphDataset:
         adj_blocks: List[torch.Tensor] = [] # type: ignore
         sizes: List[int] = []
         for idx in indices:
-            x_i, adj_i = self.graphs[idx].to_tensors()
+            if dense_adj:
+                x_i, adj_i = self.graphs[idx].to_tensors()
+            else:
+                # ``to_tensors`` builds its dense adjacency from the edge list,
+                # so when no dense output is wanted the per-graph N x N matrix
+                # should not be built either.
+                x_i, _ = self.graphs[idx].to_sparse_tensors()
+                adj_i = None
             n_i = int(x_i.size(0))
             if n_i <= 0:
                 logger.error("Graph at idx %d has 0 nodes", idx)
                 raise ValueError(f"Graph at idx {idx} has 0 nodes")
             node_features.append(x_i)
-            adj_blocks.append(adj_i)
+            if adj_i is not None:
+                adj_blocks.append(adj_i)
             sizes.append(n_i)
 
         if node_features:
@@ -895,13 +916,14 @@ class GraphDataset:
         # because 17712 scattered single-element writes into a 289 MB tensor
         # have far worse cache locality than block_diag's contiguous block
         # copies. The cost here is dominated by touching the dense matrix at
-        # all, not by how it is assembled; removing it outright would need the
-        # (x, adj, ptr, labels) batch contract to change.
-        batch_adj = (
-            torch.block_diag(*adj_blocks)
-            if adj_blocks
-            else torch.zeros((0, 0), dtype=torch.float32)
-        )
+        # all, not by how it is assembled -- which is what ``dense_adj=False``
+        # avoids.
+        if not dense_adj:
+            batch_adj = None
+        elif adj_blocks:
+            batch_adj = torch.block_diag(*adj_blocks)
+        else:
+            batch_adj = torch.zeros((0, 0), dtype=torch.float32)
         ptr = np.cumsum([0] + sizes, dtype=np.int64)
         if np.any(np.diff(ptr) <= 0) or (len(ptr) != len(indices) + 1):
             raise AssertionError(

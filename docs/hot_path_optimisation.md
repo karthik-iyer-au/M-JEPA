@@ -256,6 +256,124 @@ installed into system site-packages, because `torch_geometric` 2.8.1 imports
 `jinja2` on the TUDataset path used to load MUTAG. `torch` stayed at 2.11.0+cpu
 throughout.
 
+### Removing the dense batch adjacency
+
+An earlier revision of this document listed this as *deliberately not
+attempted*, on the grounds that the failure mode is silent. It has now been
+done, with the silence removed first.
+
+Nothing in the encode path read the dense block-diagonal adjacency any more:
+`_encode_graph` hands encoders the edge list and rebuilds a dense matrix only
+for encoders that still need one. The matrix was built, moved to the device and
+in places scanned again, every step, for nothing.
+
+**The invariants were checked before the change, not after.** Dropping the
+matrix means the encoders see only `extras["edge_index"]`, which is equivalent
+only if, for every graph: there are no duplicate directed edges (a dense cell is
+set to `1.0` however many times an edge is listed, but an edge list
+double-counts it during message passing); no adjacency weight differs from
+`1.0` (weights are read out of the matrix when one is present, and default to
+`1.0` when it is not); the node count the collator offsets by equals the one
+`to_tensors()` produces (otherwise the batched edge index points at other
+atoms); and edge indices stay in range. All four hold on **4688 graphs and
+395 282 directed edges** across all ten datasets. Harness:
+`check_sparse_invariants.py`.
+
+What changed:
+
+* `GraphDataset.get_batch(..., dense_adj=False)` skips `torch.block_diag` and
+  builds node features from `to_sparse_tensors()`, so the per-graph N x N
+  matrices are not built either.
+* `_GraphBatchCollator` skips it by default, deciding by **signature** whether
+  the dataset supports the keyword rather than catching `TypeError` around the
+  call — so a dataset whose `get_batch` predates the keyword keeps the dense
+  contract, and a genuine `TypeError` raised *inside* `get_batch` is not
+  mistaken for an unsupported keyword and silently retried.
+* `_move_batch_to_device` skips the transfer; `_build_graph_view`,
+  `experiments/case_study.py::_batch_to_graph` and
+  `scripts/commands/finetune.py` accept an absent adjacency.
+* **`None`, never an empty tensor.** An empty adjacency reads as "a batch with
+  no edges" and yields embeddings for an edgeless graph; `None` reads as "not
+  provided". Three guards now raise instead: in the collator, in
+  `_build_graph_view` and in `_batch_to_graph`. An explicitly edgeless batch is
+  still accepted.
+
+Two further instances of the same defect were found and fixed:
+
+* `scripts/commands/finetune.py`'s evaluation path built the matrix, moved it to
+  the device, called `.nonzero()` on it to recover the edge list the dataset
+  already held, and copied `x` back to CPU as numpy. It now takes the edge list
+  from the graphs. `_batch_edge_index` sorts it lexicographically to reproduce
+  `nonzero()`'s row-major order exactly: message passing accumulates in edge
+  order, so graph order would shift float32 results by rounding. Sorting makes
+  it bit-for-bit identical rather than merely equivalent.
+* `_encode_graph` fell back to `g.to_tensors()` for the dense adjacency whenever
+  it was absent, so a `GraphData` carrying an edge list built an N x N matrix
+  the sparse call path never touched — meaning the finetune path built a quarter
+  of a gigabyte *twice*. Now gated on whether anything will read it. Verified
+  both ways: zero `to_tensors` calls for a sparse-capable encoder, still one for
+  a dense-only encoder.
+
+**Equivalence: bitwise.** Not "within tolerance" — `torch.equal` on outputs and
+gradients, for all ten datasets and all four backbones, and for the finetune
+path on six datasets including that its edge list equals `adj.nonzero().T`
+exactly, ordering included. This is the expected result, since the encoders
+receive the identical edge list either way. Harnesses:
+`check_no_dense_adj.py`, `check_finetune_path.py`.
+
+**Measured effect** (same process, A/B between the two collator settings, batch
+sized to ~6000 nodes = a 136 MB matrix, median of 15):
+
+| | Tox21 | ESOL | BBBP | SIDER |
+| --- | ---: | ---: | ---: | ---: |
+| collation | 31.2 -> 5.1 ms (**6.2x**) | 33.9 -> 3.4 ms (**9.9x**) | 32.4 -> 3.5 ms (**9.4x**) | 27.8 -> 1.6 ms (**17.8x**) |
+| full step `gcn` | 1.35x | 1.56x | 1.91x | 1.52x |
+| full step `gat` | 1.13x | 1.85x | 1.73x | 1.69x |
+| full step `mpnn` | 1.20x | 1.49x | 1.19x | 1.25x |
+| full step `dmpnn` | 1.11x | 1.16x | 1.07x | 1.11x |
+
+This stacks on top of the speedups above. **The host-to-device transfer is not
+in these numbers**: on CPU the device move is a no-op copy, so the 136 MB
+transfer per step that also disappears cost nothing here. On a GPU it should
+matter more than the figures above show — a mechanism argument, not a
+measurement, as no CUDA device was available.
+
+Harness: `bench_no_dense_adj.py`.
+
+## Determinism: an open regression in the GAT branch
+
+Found while verifying the above, and **not fixed**.
+
+With the optimised encoder, `gat`'s encode output is not bitwise reproducible
+run to run at 4 CPU threads: **2 of 20 trials** on an idle box, at 3-5e-06
+relative. The dense path it replaced measured **0 of 20** under the same test,
+twice, interleaved. `gcn` and `mpnn` measured 0 of 20 throughout.
+
+What is known:
+
+* It is in the encode step. Pooling alone on a fixed input is deterministic over
+  200 repeats.
+* It is not a logic error. The magnitude sits inside the float32
+  accumulation-order noise already documented here, and at
+  `torch.set_num_threads(1)` both paths are bitwise identical — which is how the
+  equivalence proofs above were run.
+* It could **not** be pinned to an operation. `index_add_` (1-D and 2-D) and
+  `scatter_reduce_` with `amax` are each deterministic in isolation at these
+  sizes; a hand-traced copy of the GAT loop was deterministic over 40 trials x 5
+  repeats; `torch.use_deterministic_algorithms(True)` flags nothing. It did not
+  reproduce on demand in a tight loop, only across trials that construct a fresh
+  encoder, which points at allocation-dependent threading rather than at the
+  maths.
+* A destination-sort fix was tried. The event did not trigger during that test,
+  so **the fix is unverified and was not committed.** Claiming it works is not
+  supportable from the measurements.
+
+Practical consequence for the reproduction run: `gat` cannot be called bitwise
+reproducible on multi-threaded CPU. A metric such as AUROC will not move at
+5e-06 on embeddings, so this is unlikely to affect reported numbers, but a
+determinism-critical evaluation should pin `torch.set_num_threads(1)`, where the
+behaviour is exactly reproducible.
+
 ## Negative results
 
 * **Assembling the block-diagonal adjacency directly was slower and was
@@ -310,11 +428,17 @@ Each change was checked against the code it replaced before being kept.
   empty graphs, graph-ptr without a leading zero, rows past the final pointer,
   gaps in graph ids, one node per graph, edgeless molecules.
 
+A trap worth recording: comparing two runs of `DMPNN` without `eval()` shows
+differences of 10-80%, because `DMPNNLayer` carries `nn.Dropout(0.1)` and the
+two runs draw different masks. That is a harness bug, not a finding; an early
+version of the dense-adjacency check reported it as one.
+
 Harnesses: `check_equiv.py`, `check_pipeline.py`, `check_all_assays.py`,
-`check_esol.py`, `check_molsanity_datasets.py`, `bench_final.py`,
+`check_esol.py`, `check_molsanity_datasets.py`, `check_sparse_invariants.py`,
+`check_no_dense_adj.py`, `check_finetune_path.py`, `bench_final.py`,
 `bench_all_assays.py`, `bench_esol.py`, `bench_molsanity_datasets.py`,
-`bench_dmpnn_repeat.py`, `bench_dmpnn_mutag.py`, `bench_dmpnn_family.py`
-(scratch, not committed — they import the pre-change
+`bench_dmpnn_repeat.py`, `bench_dmpnn_mutag.py`, `bench_dmpnn_family.py`,
+`bench_no_dense_adj.py` (scratch, not committed — they import the pre-change
 implementations by copy). The committed
 equivalents are `tests/test_hot_path_equivalence.py`, which pins the same
 behaviour on synthetic fixtures so it stays fast in CI.
@@ -328,17 +452,34 @@ re-taken this way.)
 
 ## Test status
 
-Full suite before and after: **7 failed, 633 passed, 9 skipped, 7 errors**,
-identical failure sets. The 7 failures are all missing optional dependencies
-(`pyarrow`/`fastparquet`, `seaborn`, a broken `pydantic` build) and fail the
-same way on an unmodified tree.
+Full suite before and after: **7 failed, 9 skipped, 7 errors**, identical
+failure sets (633 passed at the start of this work, 685 now). The 7 failures are
+all missing optional dependencies (`pyarrow`/`fastparquet`, `seaborn`, a broken
+`pydantic` build) and fail the same way on an unmodified tree.
 
-One real regression was found and fixed during this work: making `adj` optional
+`tests/scripts/ci/test_phase2_artifacts.py::test_collect_phase2_artifacts_copies_all_steps`
+hangs intermittently on an unmodified tree — its stubbed `ssh` blocks forever on
+a pipe read — and once held a baseline run for 41 minutes. It is unrelated to
+any change here; kill the `stubs/ssh` process to let the run continue.
+
+Two real regressions were found and fixed during this work. Making `adj` optional
 meant `encoder(graph_obj)` began binding successfully, which broke
 `_encode_graph_flex`'s convention probe (it calls exactly that and falls back on
 `TypeError`). `GNNEncoder.forward` now raises `TypeError` for a non-tensor first
 argument, restoring the previous contract. This took
 `tests/experiments/test_case_study.py` from 11 failures back to 25 passed.
+
+The second came from dropping the dense adjacency: `experiments/case_study.py`
+consumes the same batch tuple and did `batch_adj.to(device_t)`, which raised
+`AttributeError: 'NoneType' object has no attribute 'to'` in
+`test_tox21_case_study_smoke`. The audit that preceded the change covered
+`training/supervised.py` and direct `get_batch` callers, and missed it because
+`case_study.py` reaches the batch through the collator. Worth recording how it
+was found: the test **passes in isolation and passes with its whole file
+(25/25)**, and only fails in a wider run, which made it look like a
+cross-file ordering flake. It was not. Only the traceback settled it. A
+repo-wide sweep for batch-tuple consumers followed, which is what turned up the
+`finetune.py` and `_encode_graph` instances above.
 
 ## Reproducibility note
 
@@ -349,21 +490,6 @@ masked and the published pretraining run would no longer reproduce. Only
 
 ## Remaining
 
-* **The dense batch adjacency still exists** and is still moved to the device
-  every step, although nothing in the `GNNEncoder`/`DMPNN` encode path reads it
-  any more. Removing it would save the ~47 ms/step that `get_batch` spends
-  building it (roughly a further 1.4x on the `mpnn` step) plus a 289 MB
-  host-to-device transfer per step.
-
-  **Deliberately not attempted.** It requires changing the
-  `(x, adj, ptr, labels)` batch contract that `scripts/commands/finetune.py`,
-  `_move_batch_to_device` and `_build_graph_view` rely on, and the failure mode
-  is silent: hand a non-sparse encoder an absent or empty adjacency and it
-  returns plausible, wrong embeddings rather than raising. With a paid
-  reproduction run pending whose whole purpose is to match the published
-  numbers, a 20-25% saving is not worth that risk. If it is taken later, the
-  safe shape is for `_build_graph_view` to set `adj=None` (never an empty
-  tensor) so `_encode_graph` rebuilds the dense form for encoders that need it.
 * `explain/integrated_gradients.py` loops over `m_steps`, but each iteration is
   a full forward and backward, not a cheap Python operation. Batching the
   interpolation steps into one graph batch would help, at the cost of memory and

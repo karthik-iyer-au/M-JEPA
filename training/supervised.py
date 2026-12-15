@@ -13,6 +13,7 @@ from __future__ import annotations
 import atexit
 import copy
 import csv
+import inspect
 import logging
 import math
 import os
@@ -554,16 +555,51 @@ def _simple_pack_batch(dataset, batch_indices, task_type: str):
 class _GraphBatchCollator:
     """Callable that packs graph indices into batched tensors."""
 
-    def __init__(self, dataset, task_type: str):
+    def __init__(self, dataset, task_type: str, *, dense_adj: Optional[bool] = None):
         self.dataset = dataset
         self.task_type = task_type
+        # Nothing in the encode path reads the dense block-diagonal adjacency
+        # any more -- ``_encode_graph`` hands encoders the edge list, and
+        # rebuilds a dense matrix for the ones that still need one. Building it
+        # here costs a (sum N_i)^2 float32 allocation per step (289 MB for 256
+        # Tox21 molecules, 0.02% non-zero) plus the same again as a
+        # host-to-device copy, so it is skipped when the dataset can skip it.
+        # Pass ``dense_adj=True`` to force the old behaviour.
+        if dense_adj is None:
+            dense_adj = not self._dataset_accepts_dense_adj_flag(dataset)
+        self.dense_adj = bool(dense_adj)
+
+    @staticmethod
+    def _dataset_accepts_dense_adj_flag(dataset) -> bool:
+        """Whether ``dataset.get_batch`` takes a ``dense_adj`` keyword.
+
+        Checked by signature rather than by catching ``TypeError`` around the
+        call, so a genuine ``TypeError`` raised from inside ``get_batch`` is not
+        mistaken for an unsupported keyword and silently retried.
+        """
+
+        get_batch = getattr(dataset, "get_batch", None)
+        if get_batch is None:
+            return False
+        try:
+            sig = inspect.signature(get_batch)
+        except (TypeError, ValueError):
+            return False
+        param = sig.parameters.get("dense_adj")
+        return param is not None and param.kind in (
+            inspect.Parameter.KEYWORD_ONLY,
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        )
 
     def __call__(self, batch_indices):
         indices = [int(i) for i in batch_indices]
         if not indices:
             raise ValueError("GraphBatchCollator received an empty batch")
         if hasattr(self.dataset, "get_batch"):
-            batch = self.dataset.get_batch(indices)
+            if self.dense_adj:
+                batch = self.dataset.get_batch(indices)
+            else:
+                batch = self.dataset.get_batch(indices, dense_adj=False)
         else:
             batch = _simple_pack_batch(self.dataset, indices, self.task_type)
         if not isinstance(batch, (tuple, list)):
@@ -582,6 +618,17 @@ class _GraphBatchCollator:
         extras_dict = dict(extras) if isinstance(extras, dict) else {}
         if "batch_indices" not in extras_dict:
             extras_dict["batch_indices"] = torch.as_tensor(indices, dtype=torch.long)
+
+        if batch_adj is None and extras_dict.get("edge_index") is None:
+            # Fail here rather than downstream. With neither representation the
+            # encode path would treat the batch as edgeless and return
+            # plausible, wrong embeddings instead of raising.
+            raise ValueError(
+                "Batch has neither a dense adjacency nor an edge_index: "
+                f"{type(self.dataset).__name__}.get_batch returned no adjacency "
+                "and supplied no edge list. Construct the collator with "
+                "dense_adj=True for datasets that cannot provide an edge_index."
+            )
 
         return batch_x, batch_adj, batch_ptr, batch_labels, extras_dict
 
@@ -812,7 +859,11 @@ def _move_batch_to_device(batch, device: torch.device, non_blocking: bool):
         raise ValueError("Expected batch of length 4 or 5")
 
     batch_x = batch_x.to(device=device, non_blocking=non_blocking)
-    batch_adj = batch_adj.to(device=device, non_blocking=non_blocking)
+    # ``batch_adj`` is ``None`` when the collator skipped the dense
+    # block-diagonal; skipping the transfer is most of the point, since it is
+    # the largest tensor in the batch by two orders of magnitude.
+    if batch_adj is not None:
+        batch_adj = batch_adj.to(device=device, non_blocking=non_blocking)
     batch_ptr = batch_ptr.to(device=device, non_blocking=non_blocking)
     batch_labels = (
         batch_labels.to(device=device, non_blocking=non_blocking)
@@ -882,7 +933,7 @@ def _ensure_binary_classification_logits(logits: torch.Tensor) -> torch.Tensor:
 
 def _build_graph_view(
     batch_x: torch.Tensor,
-    batch_adj: torch.Tensor,
+    batch_adj: Optional[torch.Tensor],
     batch_ptr: Optional[torch.Tensor],
     batch_meta: object,
 ) -> SimpleNamespace:
@@ -908,12 +959,21 @@ def _build_graph_view(
             edge_index = torch.as_tensor(edge_index, dtype=torch.long, device=device)
         else:
             edge_index = edge_index.to(device=device, dtype=torch.long)
+    elif isinstance(batch_adj, torch.Tensor) and batch_adj.numel() > 0:
+        idx = (batch_adj > 0).nonzero(as_tuple=False).T
+        edge_index = idx.to(device=device, dtype=torch.long)
+    elif batch_adj is None:
+        # Neither representation. Synthesising a zero-edge ``edge_index`` here
+        # would hand the encoder an edgeless batch and get plausible, wrong
+        # embeddings back; an absent adjacency means "not provided", not "no
+        # edges", so this is an error rather than an empty graph.
+        raise ValueError(
+            "_build_graph_view received neither a dense adjacency nor an "
+            "edge_index. An edgeless batch must still arrive as an explicit "
+            "empty edge_index or an empty adjacency tensor."
+        )
     else:
-        if isinstance(batch_adj, torch.Tensor) and batch_adj.numel() > 0:
-            idx = (batch_adj > 0).nonzero(as_tuple=False).T
-            edge_index = idx.to(device=device, dtype=torch.long)
-        else:
-            edge_index = torch.zeros((2, 0), dtype=torch.long, device=device)
+        edge_index = torch.zeros((2, 0), dtype=torch.long, device=device)
 
     pos = extras.get("pos") if isinstance(extras, dict) else None
     if pos is not None:
@@ -2730,7 +2790,7 @@ def _train_linear_head_impl(
 
     def _get_graph_embeddings(
         batch_x: torch.Tensor,
-        batch_adj: torch.Tensor,
+        batch_adj: Optional[torch.Tensor],
         batch_ptr: Optional[torch.Tensor],
         batch_meta: object,
     ) -> torch.Tensor:
