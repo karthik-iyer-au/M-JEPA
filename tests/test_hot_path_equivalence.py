@@ -354,6 +354,37 @@ def test_subgraph_matches_the_dict_relabel_loop(idx):
 # ------------------------------------------------------------------ scatter
 
 
+@pytest.mark.parametrize("index_shape", [(12,), (3, 5), (0,)])
+def test_gather_nodes_backward_matches_the_expanded_scatter_add(index_shape):
+    """``gather_nodes`` mirrors ``index_select`` with a CUDA-graph-friendly
+    backward. Both the forward and the gradient must stay bitwise identical."""
+    from utils.indexing import gather_nodes
+
+    torch.manual_seed(0)
+    n, h = 9, 4
+    index = torch.randint(0, n, index_shape)
+
+    x = torch.randn(n, h, dtype=torch.float64, requires_grad=True)
+    xr = x.detach().clone().requires_grad_(True)
+    out = gather_nodes(x, index)
+    ref = torch.index_select(xr, 0, index.reshape(-1))
+    assert torch.equal(out.reshape(-1, h), ref)
+
+    grad = torch.randn_like(out)
+    out.backward(grad)
+    ref.backward(grad.reshape(-1, h))
+    assert torch.equal(x.grad, xr.grad)
+
+    # and against the expanded scatter_add_ form it replaced
+    flat = index.reshape(-1)
+    grad_input = grad.reshape(flat.numel(), h)
+    want = grad.new_zeros((n, h))
+    if grad_input.numel():
+        view = (flat.numel(), 1)
+        want.scatter_add_(0, flat.view(view).expand_as(grad_input), grad_input)
+    assert torch.equal(x.grad, want)
+
+
 @pytest.mark.parametrize("shape", [(40, 7), (1, 3), (0, 5)])
 def test_scatter_sum_matches_the_expanded_scatter_add(shape):
     e, h = shape

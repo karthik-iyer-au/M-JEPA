@@ -47,6 +47,12 @@ a round trip through a quarter-gigabyte intermediate.
 * **`utils/scatter.py`** — the `scatter_sum` fallback uses `index_add_` rather
   than `scatter_add_` with an index tensor expanded to the full shape of the
   source (36 MB at batch 256, hidden 256). **Memory only; no speed change.**
+* **`utils/indexing.py`** — the same change in `gather_nodes`'s backward, which
+  runs once per DMPNN layer per step (36 MB per layer, 144 MB per step at four
+  layers). `index_add_` is equally capturable in a CUDA graph: the operation
+  this helper exists to avoid is `aten::_index_put_impl_`, which
+  advanced-indexing backward dispatches to, not `scatter_add_`. **Memory only;
+  measured 0.75 ms either way.**
 
 ## Measured effect
 
@@ -79,8 +85,10 @@ already message-passing over an edge list; its 1.3x comes from dropping the
   contiguous block copies. Collation is dominated by touching the dense matrix
   at all, not by how it is assembled.
 * **`scatter_sum` with `index_add_` is not faster on CPU** — 68.6 ms against
-  68.8 ms for E=17712, H=256. It was kept only because it avoids a 36 MB
-  temporary, with bitwise-identical output.
+  68.8 ms for E=17712, H=256, and 0.75 ms against 0.75 ms for the `gather_nodes`
+  backward. Both were kept only because they avoid a large temporary, with
+  bitwise-identical output. The first guess — that expanding the index cost more
+  than the reduction — was wrong.
 
 ## Equivalence
 
@@ -131,12 +139,21 @@ masked and the published pretraining run would no longer reproduce. Only
 
 ## Remaining
 
-* The dense batch adjacency still exists and is still moved to the device every
-  step. Nothing in the `GNNEncoder`/`DMPNN` encode path reads it any more, so
-  removing it is the next substantial win — but it requires changing the
-  `(x, adj, ptr, labels)` batch contract that `scripts/commands/finetune.py` and
-  `_move_batch_to_device` rely on. **Not attempted.** No GPU was available here,
-  so the size of that win on an H100 is unmeasured and is not claimed.
+* **The dense batch adjacency still exists** and is still moved to the device
+  every step, although nothing in the `GNNEncoder`/`DMPNN` encode path reads it
+  any more. Removing it would save the ~47 ms/step that `get_batch` spends
+  building it (roughly a further 1.4x on the `mpnn` step) plus a 289 MB
+  host-to-device transfer per step.
+
+  **Deliberately not attempted.** It requires changing the
+  `(x, adj, ptr, labels)` batch contract that `scripts/commands/finetune.py`,
+  `_move_batch_to_device` and `_build_graph_view` rely on, and the failure mode
+  is silent: hand a non-sparse encoder an absent or empty adjacency and it
+  returns plausible, wrong embeddings rather than raising. With a paid
+  reproduction run pending whose whole purpose is to match the published
+  numbers, a 20-25% saving is not worth that risk. If it is taken later, the
+  safe shape is for `_build_graph_view` to set `adj=None` (never an empty
+  tensor) so `_encode_graph` rebuilds the dense form for encoders that need it.
 * `explain/integrated_gradients.py` loops over `m_steps`, but each iteration is
   a full forward and backward, not a cheap Python operation. Batching the
   interpolation steps into one graph batch would help, at the cost of memory and
