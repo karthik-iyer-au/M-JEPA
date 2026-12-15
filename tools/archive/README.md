@@ -111,19 +111,22 @@ The exported config of the newest finished `tox21-hybrid` run
 (`tox21-hybrid-64dad328`, 2026-01-17) does **not** match the repository's
 defaults:
 
-| Value | Stage YAML default | W&B run config |
+| Value | What the repository would give | W&B run config |
 | --- | --- | --- |
-| `gnn_type` | `mpnn` (per `reports/ig_ablation`) | `dmpnn` |
-| `hidden_dim` | 384 | 256 |
+| `gnn_type` | not set in the `tox21` stage at all; `mpnn` is what `reports/ig_ablation` recorded | `dmpnn` |
+| `hidden_dim` | 384 (`TOX21_HIDDEN_DIM` default) | 256 |
 | `num_layers` | 4 | 4 |
 | `pretrain_epochs` | 3 | 2 |
 | `finetune_epochs` | 30 | 100 |
-| `encoder_lr` | 3.0e-6 | 1e-05 |
-| `head_lr` | 0.00025 | 0.0003 |
+| `encoder_lr` | 3.0e-6 stage default, 1e-5 under the `__hybrid__` override | 1e-05 |
+| `head_lr` | 0.00025 stage default, 3e-4 under `__hybrid__` | 0.0003 |
 
-So a rerun from the repository's own defaults would use a different
-architecture (`mpnn` rather than `dmpnn`), a smaller hidden dimension and a
-different fine-tuning schedule from the run W&B records.
+Two of these resolve cleanly: the learning rates match the `__hybrid__` block in
+`scripts/ci/per_task_hparams/tox21_hparams.yaml`, which is what a hybrid run
+should use. The rest do not. A rerun from the repository's own defaults would
+use a different architecture (`mpnn` rather than `dmpnn`), a *wider* hidden
+dimension (384 rather than 256) and a much shorter fine-tuning schedule (30
+epochs rather than 100) than the run W&B records.
 
 Also worth knowing before planning a sweep: of the two sweep ids the workflow
 pins, `ey6pd85u` has 17 runs and `ongqx38g` has **0 runs, state `PENDING`** —
