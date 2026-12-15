@@ -848,6 +848,10 @@ jobs:
           PRETRAIN_EXP_ID: ${{ env.PRETRAIN_EXP_ID }}
           EXP_ROOT: ${{ env.EXP_ROOT }}
           EXPERIMENTS_ROOT: ${{ env.EXPERIMENTS_ROOT }}
+          # The baseline stage evaluates the frozen pretrained encoder and
+          # fine-tunes nothing, so there are no per-assay fine-tuned weights to
+          # require. The gate still hashes whatever checkpoints are present.
+          TOX21_REQUIRE_WEIGHTS: "0"
         run: |
           bash "$GITHUB_WORKSPACE/scripts/ci/collect-tox21-artifacts.sh" baseline "$GITHUB_WORKSPACE/tox21_baseline_outputs"
 
@@ -1046,6 +1050,14 @@ jobs:
           PRETRAIN_EXP_ID: ${{ env.PRETRAIN_EXP_ID }}
           EXP_ROOT: ${{ env.EXP_ROOT }}
           EXPERIMENTS_ROOT: ${{ env.EXPERIMENTS_ROOT }}
+          # The evaluation stage reports fine-tuned numbers, so its weights
+          # must survive the run: without them the table cannot be reproduced
+          # or re-evaluated once the Vast instance is destroyed. Each assay
+          # must have exported at least one usable checkpoint. The seed grid
+          # lives in the stage config, so set TOX21_SEEDS here as well (e.g.
+          # "1,2,3") to require the full assay x seed grid instead.
+          TOX21_TASKS: "NR-AR,NR-AR-LBD,NR-AhR,NR-Aromatase,NR-ER,NR-ER-LBD,NR-PPAR-gamma,SR-ARE,SR-ATAD5,SR-HSE,SR-MMP,SR-p53"
+          TOX21_REQUIRE_WEIGHTS: "1"
         run: |
           bash "$GITHUB_WORKSPACE/scripts/ci/collect-tox21-artifacts.sh" evaluation "$GITHUB_WORKSPACE/tox21_eval_outputs"
 

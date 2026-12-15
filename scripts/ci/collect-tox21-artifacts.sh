@@ -112,7 +112,12 @@ collect_dir() {
 
   local parent="${remote_path%/*}" basename="${remote_path##*/}"
   [[ -z "$parent" || "$parent" == "$remote_path" ]] && parent="/"
-  if ssh "${SSH_OPTS[@]}" "$REMOTE" "cd '$parent' && tar -cf - '$basename'" | tar -xf - -C "$local_path"; then
+  # The archive is rooted at "$basename/", while "$local_path" already names
+  # that directory, so extracting as-is produced <local>/stage-outputs/
+  # stage-outputs/... and downstream steps looking for the reports found an
+  # empty directory. Strip the leading component so the contents land in
+  # "$local_path" itself, matching what rsync and scp do.
+  if ssh "${SSH_OPTS[@]}" "$REMOTE" "cd '$parent' && tar -cf - '$basename'" | tar -xf - --strip-components=1 -C "$local_path"; then
     return 0
   fi
 
@@ -159,7 +164,8 @@ collect_files_matching() {
           [[ -z "$rel" ]] && continue
           local dest_path="${local_dir}/${rel}"
           mkdir -p "$(dirname "$dest_path")"
-          copy_file "${remote_dir}/${rel}" "$dest_path" "${remote_dir}/${rel}"
+          # Best-effort: one unreadable report must not abandon the rest.
+          copy_file "${remote_dir}/${rel}" "$dest_path" "${remote_dir}/${rel}" || true
         done <<<"$found"
       fi
     fi
@@ -192,7 +198,22 @@ copy_file() {
     echo "[collect][warn] ${label}: scp failed for $remote_path; attempting ssh stream" >&2
   fi
 
-  if ssh "${SSH_OPTS[@]}" "$REMOTE" "cat '$remote_path'" >"$local_path"; then
+  # Stream to a temporary file, not to $local_path directly. The shell creates
+  # and truncates the redirect target *before* ssh runs, so a mid-stream
+  # failure would otherwise leave a truncated file where a complete one is
+  # expected -- present, non-empty, and unloadable. Only a clean exit, with a
+  # byte count matching the remote, is allowed to become the real file.
+  local tmp_path="${local_path}.partial"
+  if ssh "${SSH_OPTS[@]}" "$REMOTE" "cat '$remote_path'" >"$tmp_path"; then
+    local remote_size local_size
+    remote_size="$(ssh "${SSH_OPTS[@]}" "$REMOTE" "stat -c '%s' '$remote_path'" 2>/dev/null || true)"
+    local_size="$(stat -c '%s' "$tmp_path" 2>/dev/null || echo "")"
+    if [[ -n "$remote_size" && -n "$local_size" && "$remote_size" != "$local_size" ]]; then
+      rm -f "$tmp_path"
+      echo "[collect][warn] ${label}: ssh stream truncated for $remote_path (${local_size} of ${remote_size} bytes); discarded" >&2
+      return 1
+    fi
+    mv -f "$tmp_path" "$local_path"
     local mtime
     mtime="$(ssh "${SSH_OPTS[@]}" "$REMOTE" "stat -c '%y' '$remote_path'" 2>/dev/null || true)"
     if [[ -n "$mtime" ]]; then
@@ -201,8 +222,10 @@ copy_file() {
     echo "[collect] copied ${label} from $remote_path via ssh stream" >&2
     return 0
   fi
+  rm -f "$tmp_path"
 
   echo "[collect][warn] ${label}: all copy strategies failed for $remote_path" >&2
+  return 1
 }
 
 # Stage outputs (tox21_*.json) live under stage-outputs/
@@ -221,17 +244,146 @@ collect_files_matching "$remote_tox21" "$dest_root" '*.json' '*.csv' '*.tsv'
 collect_dir "${remote_tox21}/logs" "$dest_root/logs" "tox21-logs"
 
 # Explicitly copy aggregated metrics CSVs when present.
-copy_file "${remote_tox21}/tox21_pretrain_frozen_metrics.csv" "${dest_root}/tox21_pretrain_frozen_metrics.csv" "tox21-baseline-csv"
-copy_file "${remote_tox21}/tox21_fine_tuned_metrics.csv" "${dest_root}/tox21_fine_tuned_metrics.csv" "tox21-eval-csv"
+copy_file "${remote_tox21}/tox21_pretrain_frozen_metrics.csv" "${dest_root}/tox21_pretrain_frozen_metrics.csv" "tox21-baseline-csv" || true
+copy_file "${remote_tox21}/tox21_fine_tuned_metrics.csv" "${dest_root}/tox21_fine_tuned_metrics.csv" "tox21-eval-csv" || true
 
 # Copy the tox21 gate env file for downstream steps.
-copy_file "$remote_gate" "$dest_root/tox21_gate.env" "tox21-gate"
+copy_file "$remote_gate" "$dest_root/tox21_gate.env" "tox21-gate" || true
 
 # Copy the aggregated tox21 log from the global LOG_DIR.
-copy_file "${remote_logs}/tox21.log" "$dest_root/logs/tox21.log" "tox21-log"
+copy_file "${remote_logs}/tox21.log" "$dest_root/logs/tox21.log" "tox21-log" || true
+
+# ---------------------------------------------------------------------------
+# Fine-tuned weights.
+#
+# Everything above collects reports, metrics, explanations and logs -- enough
+# to *report* a result, not enough to *reproduce* one. Without the fine-tuned
+# checkpoints a green run proves only that the numbers were printed. The
+# weights live under the finetune checkpoint root, laid out by
+# scripts/commands/finetune.py as:
+#
+#   <ckpt_dir>/<assay>/seed_<seed>/ft_best.pt     <- the per-cell checkpoint
+#   <ckpt_dir>/<assay>/seed_<seed>/ft_epoch_N.pt  <- per-epoch snapshots (bulk)
+#   <ckpt_dir>/<assay>/head.pt                    <- link to the best head
+#   <ckpt_dir>/<assay>/encoder_ft_<alias>.pt      <- exported fine-tuned encoder
+#
+# Per-epoch snapshots are excluded by default because they dominate the upload
+# size and the best checkpoint supersedes them; set TOX21_COLLECT_EPOCH_CKPTS=1
+# to include them.
+# ---------------------------------------------------------------------------
+
+remote_finetune="${FINETUNE_DIR:-}"
+if [[ -z "$remote_finetune" ]]; then
+  remote_finetune="${remote_root}/finetune"
+fi
+remote_finetune="${remote_finetune%/}"
+
+weights_root="$dest_root/weights"
+
+collect_weights() {
+  local remote_path="$1"
+  local local_path="$2"
+  if ! ssh "${SSH_OPTS[@]}" "$REMOTE" "test -d '$remote_path'" >/dev/null 2>&1; then
+    echo "[collect][warn] weights: remote checkpoint root missing: $remote_path" >&2
+    return 0
+  fi
+  mkdir -p "$local_path"
+
+  local includes=(--include='*/' --include='ft_best.pt' --include='head.pt' --include='encoder_ft*.pt' --include='calibrator*.json')
+  if [[ "${TOX21_COLLECT_EPOCH_CKPTS:-0}" == "1" ]]; then
+    includes+=(--include='ft_epoch_*.pt')
+  fi
+  includes+=(--exclude='*')
+
+  if (( copy_with_rsync )); then
+    if "${RSYNC[@]}" "${includes[@]}" "$REMOTE:${remote_path}/" "$local_path/" >/dev/null 2>&1; then
+      echo "[collect] copied weights from $remote_path via rsync" >&2
+      return 0
+    fi
+    echo "[collect][warn] weights: rsync failed for $remote_path; falling back to per-file copy" >&2
+  fi
+
+  # Per-file fallback: enumerate remotely, then copy each one. Unlike the
+  # report helpers this reports failure, because a half-collected checkpoint
+  # set is the exact condition this stage exists to catch.
+  local patterns=(-name 'ft_best.pt' -o -name 'head.pt' -o -name 'encoder_ft*.pt' -o -name 'calibrator*.json')
+  if [[ "${TOX21_COLLECT_EPOCH_CKPTS:-0}" == "1" ]]; then
+    patterns+=(-o -name 'ft_epoch_*.pt')
+  fi
+  local found rc=0
+  if found=$(ssh "${SSH_OPTS[@]}" "$REMOTE" "cd '$remote_path' && find . -type f \\( ${patterns[*]} \\) -printf '%P\n'" 2>/dev/null); then
+    local rel
+    while IFS= read -r rel; do
+      [[ -z "$rel" ]] && continue
+      if ! copy_file "${remote_path}/${rel}" "${local_path}/${rel}" "weights/${rel}"; then
+        rc=1
+      fi
+    done <<<"$found"
+  else
+    echo "[collect][warn] weights: could not enumerate $remote_path" >&2
+    return 1
+  fi
+  return "$rc"
+}
+
+weights_copy_rc=0
+collect_weights "$remote_finetune" "$weights_root" || weights_copy_rc=$?
 
 # Emit summary for debugging.
 if command -v find >/dev/null 2>&1; then
   echo "[collect] contents of $dest_root:" >&2
   find "$dest_root" -maxdepth 2 -mindepth 1 -print >&2 || true
+fi
+
+# ---------------------------------------------------------------------------
+# Gate: hash what was collected and fail if a declared weight is missing.
+#
+# TOX21_TASKS and TOX21_SEEDS declare the expected (assay, seed) grid. The
+# expectation is declared, never inferred -- inferring it from what landed on
+# disk would make a run that exported nothing "expect" nothing and pass, which
+# is the defect this gate exists to close.
+#
+# Set TOX21_REQUIRE_WEIGHTS=0 to downgrade the gate to a warning. Do that only
+# for a stage that genuinely trains nothing; a run whose numbers you intend to
+# publish needs its weights.
+# ---------------------------------------------------------------------------
+
+verifier="$(dirname "${BASH_SOURCE[0]}")/verify_weight_export.py"
+require_weights="${TOX21_REQUIRE_WEIGHTS:-1}"
+
+if [[ ! -f "$verifier" ]]; then
+  echo "[collect][warn] weight verifier not found at $verifier; skipping the weight gate" >&2
+elif ! command -v python3 >/dev/null 2>&1; then
+  echo "[collect][warn] python3 unavailable; skipping the weight gate" >&2
+else
+  mkdir -p "$weights_root"
+  python3 "$verifier" manifest "$weights_root" || true
+
+  verify_args=(verify "$weights_root")
+  if [[ -n "${TOX21_TASKS:-}" && -n "${TOX21_SEEDS:-}" ]]; then
+    # Strongest form: every (assay, seed) cell must be present.
+    verify_args+=(--assays "${TOX21_TASKS}" --seeds "${TOX21_SEEDS}")
+  elif [[ -n "${TOX21_TASKS:-}" ]]; then
+    # The seed grid lives in the stage config rather than the workflow, so the
+    # assay list alone is the usual declaration. Each assay must still have
+    # produced at least one checkpoint.
+    verify_args+=(--assays "${TOX21_TASKS}")
+    echo "[collect] TOX21_SEEDS unset: requiring at least one checkpoint per declared assay. Set TOX21_SEEDS to require the full grid." >&2
+  else
+    echo "[collect][warn] TOX21_TASKS unset: the gate can only check that *some* checkpoints were collected, not that every assay is present. Set TOX21_TASKS to make the assay list a hard requirement." >&2
+  fi
+  if [[ "$require_weights" != "1" ]]; then
+    verify_args+=(--allow-empty)
+  fi
+
+  verify_rc=0
+  python3 "$verifier" "${verify_args[@]}" || verify_rc=$?
+
+  if (( verify_rc != 0 || weights_copy_rc != 0 )); then
+    if [[ "$require_weights" == "1" ]]; then
+      echo "[collect][fatal] fine-tuned weights are missing or incomplete for stage '${stage_label}'; failing so the run is not recorded as reproducible" >&2
+      exit 4
+    fi
+    echo "[collect][warn] weight export incomplete (TOX21_REQUIRE_WEIGHTS=${require_weights}); continuing" >&2
+  fi
 fi
