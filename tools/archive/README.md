@@ -241,15 +241,20 @@ Only the last costs GPU money.
    steps 3–5 are the only path. Do not spend time re-checking
    `/data/mjepa/experiments` from a container; see *The old Vast volume is
    gone* above for why that path looks like a hit and is not.
-1. **Export the W&B run record** (command 4). Minutes, no GPU. It is the only
-   surviving copy of the published hyperparameters and the per-assay scores,
-   and it sits under a university entity.
+1. ~~Export the W&B run record~~ **Done, 2026-12-16.** 6000 runs pulled and the
+   surviving part committed to `reports/wandb_record/`, including one run's
+   resolved `config.yaml` and all 12 assays' per-molecule predictions. Read
+   that directory's README before step 2: no run in the export reaches the
+   AUROC range usually seen in published Tox21 work, which may mean the
+   manuscript's runs were never logged there at all.
 2. **Identify the published run — or accept that the rerun is a
    re-measurement.** Match the ESOL/Tox21 numbers in
    <https://doi.org/10.1021/acs.jcim.6c00828> against the exported
    `summaryMetrics`. The author cannot identify the run from memory, and
    pubs.acs.org blocks automated fetches, so this needs a person with the paper
-   in front of them. It is *not* a blocker: steps 3–5 can run without it, and
+   in front of them — the table to compare against is
+   `reports/wandb_record/tox21_run_candidates.md`, 76 runs with per-assay
+   AUROC. It is *not* a blocker: steps 3–5 can run without it, and
    *What a rerun can and cannot claim* above says what the results may then be
    called. Doing it only upgrades the rerun from a re-measurement to a
    reproduction attempt. *Not done.*
