@@ -346,7 +346,13 @@ def test_stream_directory_per_run_cap_resumable(monkeypatch, tmp_path):
         __module__ = "tests.fake"
         __qualname__ = "GraphDataset"
 
-    cache_warm._mdataset.GraphDataset = DummyGraphDataset
+    # monkeypatch, not a bare assignment: ``cache_warm._mdataset`` *is* the real
+    # ``data.mdataset`` module, so assigning to it directly replaced
+    # ``GraphDataset`` for the rest of the pytest process. That leaked into
+    # tests/scripts/test_tox21_fallback.py::test_tox21_evaluation_emits_ig_artifacts,
+    # which failed with "DummyGraphDataset() takes no arguments" whenever it ran
+    # after this one.
+    monkeypatch.setattr(cache_warm._mdataset, "GraphDataset", DummyGraphDataset)
 
     call_kwargs = dict(
         kind="unlabeled",
@@ -378,3 +384,31 @@ def test_stream_directory_per_run_cap_resumable(monkeypatch, tmp_path):
         manifest = pickle.load(fh)
     assert manifest["total_graphs"] == 6
     assert len(manifest["shards"]) == 3
+
+
+def test_the_real_graphdataset_survives_this_module():
+    """Guard against re-introducing the bare assignment above.
+
+    ``cache_warm._mdataset`` is the real ``data.mdataset`` module, so replacing
+    an attribute on it without monkeypatch persists for the rest of the pytest
+    process. That is not hypothetical: a bare
+    ``cache_warm._mdataset.GraphDataset = DummyGraphDataset`` in
+    ``test_stream_directory_per_run_cap_resumable`` leaked into
+    ``tests/scripts/test_tox21_fallback.py::test_tox21_evaluation_emits_ig_artifacts``,
+    which failed with "DummyGraphDataset() takes no arguments" whenever it ran
+    after this file -- passing in isolation and under the full-suite ordering,
+    failing when ``tests/scripts/`` ran as a directory.
+
+    Placed last in the file so it runs after the tests that stub the module.
+    It cannot catch a leak from another file, only from this one, which is
+    where the defect was.
+    """
+
+    from scripts.ci import cache_warm_prebuilt_datasets as cache_warm
+
+    graph_dataset = cache_warm._mdataset.GraphDataset
+    assert graph_dataset.__module__ == "data.mdataset", (
+        f"data.mdataset.GraphDataset is {graph_dataset!r} from "
+        f"{graph_dataset.__module__}; a test in this file replaced it without "
+        "monkeypatch and the replacement outlived the test"
+    )
