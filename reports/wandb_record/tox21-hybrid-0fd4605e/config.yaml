@@ -1,0 +1,387 @@
+_wandb:
+    value:
+        cli_version: 0.24.0
+        e:
+            bi9u9wv3z9p0rq7dl11tlja812smcubo:
+                args:
+                    - tox21
+                    - --cache-dir
+                    - /data/mjepa/cache/graphs_10m
+                    - --csv
+                    - /srv/mjepa/data/tox21/data.csv
+                    - --tasks
+                    - NR-AR
+                    - NR-AR-LBD
+                    - NR-AhR
+                    - NR-Aromatase
+                    - NR-ER
+                    - NR-ER-LBD
+                    - NR-PPAR-gamma
+                    - SR-ARE
+                    - SR-ATAD5
+                    - SR-HSE
+                    - SR-MMP
+                    - SR-p53
+                    - --dataset
+                    - tox21
+                    - --tox21-dir
+                    - /data/mjepa/experiments/20752315698/tox21
+                    - --pretrain-time-budget-mins
+                    - "90"
+                    - --finetune-time-budget-mins
+                    - "60"
+                    - --encoder-checkpoint
+                    - /data/mjepa/cache/pretrain/encoder.pt
+                    - --encoder-source
+                    - hybrid
+                    - --evaluation-mode
+                    - hybrid
+                    - --epochs
+                    - "100"
+                    - --patience
+                    - "12"
+                    - --head-lr
+                    - "3e-4"
+                    - --encoder-lr
+                    - "1e-5"
+                    - --lr-scheduler
+                    - cosine
+                    - --warmup-ratio
+                    - "0.10"
+                    - --min-lr
+                    - "1e-6"
+                    - --hybrid-freeze-epochs
+                    - "15"
+                    - --hybrid-lr-scheduler
+                    - cosine
+                    - --hybrid-warmup-ratio
+                    - "0.10"
+                    - --hybrid-min-lr
+                    - "1e-6"
+                    - --weight-decay
+                    - "0.0001"
+                    - --dropout
+                    - "0.2"
+                    - --head-ensemble-size
+                    - "3"
+                    - --head-scheduler
+                    - cosine
+                    - --layerwise-decay
+                    - "0.8"
+                    - --checkpoint-metric
+                    - pr_auc
+                    - --per-task-hparams
+                    - /srv/mjepa/scripts/ci/per_task_hparams/tox21_hparams.yaml
+                    - --unfreeze-top-layers
+                    - "2"
+                    - --triage-pct
+                    - "0.0"
+                    - --class-weights
+                    - auto
+                    - --seeds
+                    - "0"
+                    - "1"
+                    - "2"
+                    - "3"
+                    - "4"
+                    - --verify-match-threshold
+                    - "0.98"
+                    - --use-wandb
+                    - --explain-mode
+                    - ig,ig_motif
+                    - --explain-steps
+                    - "50"
+                    - --num-workers
+                    - "16"
+                    - --prefetch-factor
+                    - "4"
+                    - --persistent-workers
+                    - "1"
+                    - --pin-memory
+                    - "1"
+                    - --bf16
+                    - "1"
+                    - --devices
+                    - "4"
+                    - --device
+                    - cuda
+                    - --lr
+                    - "0.001"
+                    - --gnn-type
+                    - dmpnn
+                    - --hidden-dim
+                    - "256"
+                    - --num-layers
+                    - "4"
+                    - --ema-decay
+                    - "0.9521066342390598"
+                    - --contiguity
+                    - "0"
+                    - --add-3d
+                    - "0"
+                    - --temperature
+                    - "0.1"
+                    - --pretrain-epochs
+                    - "2"
+                    - --finetune-epochs
+                    - "25"
+                    - --batch-size
+                    - "256"
+                    - --full-finetune
+                cpu_count: 128
+                cpu_count_logical: 255
+                cudaVersion: "12.6"
+                disk:
+                    /:
+                        total: "1123133947904"
+                        used: "227286749184"
+                email: karthik.iyer@hotmail.com
+                executable: /data/mjepa/micromamba/envs/mjepa/bin/python
+                gpu: NVIDIA GeForce RTX 4090
+                gpu_count: 4
+                gpu_nvidia:
+                    - architecture: Ada
+                      cudaCores: 16384
+                      memoryTotal: "25757220864"
+                      name: NVIDIA GeForce RTX 4090
+                      uuid: GPU-162d4965-6cf3-888f-717d-ae0eeb9cef07
+                    - architecture: Ada
+                      cudaCores: 16384
+                      memoryTotal: "25757220864"
+                      name: NVIDIA GeForce RTX 4090
+                      uuid: GPU-377f93d1-32cd-1de7-c368-9a52b0cb1a40
+                    - architecture: Ada
+                      cudaCores: 16384
+                      memoryTotal: "25757220864"
+                      name: NVIDIA GeForce RTX 4090
+                      uuid: GPU-2e20215d-6db8-0469-0a97-20b348f5ba07
+                    - architecture: Ada
+                      cudaCores: 16384
+                      memoryTotal: "25757220864"
+                      name: NVIDIA GeForce RTX 4090
+                      uuid: GPU-e3a70de3-fe60-2159-22fc-84de7810a9ae
+                host: 2a2a9143d31a
+                memory:
+                    total: "2151605088256"
+                os: Linux-6.8.0-40-generic-x86_64-with-glibc2.39
+                program: /srv/mjepa/scripts/train_jepa.py
+                python: CPython 3.10.19
+                root: /data/mjepa/wandb
+                startedAt: "2026-01-15T22:44:00.247025Z"
+                writerId: bi9u9wv3z9p0rq7dl11tlja812smcubo
+        m: []
+        python_version: 3.10.19
+        t:
+            "1":
+                - 1
+                - 5
+                - 53
+                - 77
+            "2":
+                - 1
+                - 5
+                - 53
+                - 77
+            "3":
+                - 2
+                - 3
+                - 13
+                - 14
+                - 15
+                - 16
+            "4": 3.10.19
+            "5": 0.24.0
+            "10":
+                - 20
+            "12": 0.24.0
+            "13": linux-x86_64
+add_3d:
+    value: false
+auto_pos_class_weight:
+    value:
+        NR-AR: 22.511326860841425
+        NR-AR-LBD: 27.514767932489452
+        NR-AhR: 7.52734375
+        NR-Aromatase: 18.403333333333332
+        NR-ER: 6.809583858764187
+        NR-ER-LBD: 18.87142857142857
+        NR-PPAR-gamma: 33.67741935483871
+        SR-ARE: 5.191082802547771
+        SR-ATAD5: 25.78787878787879
+        SR-HSE: 16.384408602150536
+        SR-MMP: 5.328976034858388
+        SR-p53: 15.01418439716312
+bf16:
+    value: true
+bf16_head:
+    value: false
+cache_dir:
+    value: /data/mjepa/cache/graphs_10m_3d0_hd256_hcc656974
+calibrate:
+    value: true
+class_balance:
+    value:
+        NR-AR:
+            neg_frac: 0.9574673090158293
+            pos_frac: 0.04253269098417068
+            pos_weight: 22.511326860841425
+            total: 7265
+        NR-AR-LBD:
+            neg_frac: 0.9649304527966854
+            pos_frac: 0.03506954720331459
+            pos_weight: 27.514767932489452
+            total: 6758
+        NR-AhR:
+            neg_frac: 0.8827301878149336
+            pos_frac: 0.11726981218506642
+            pos_weight: 7.52734375
+            total: 6549
+        NR-Aromatase:
+            neg_frac: 0.948462463494245
+            pos_frac: 0.05153753650575502
+            pos_weight: 18.403333333333332
+            total: 5821
+        NR-ER:
+            neg_frac: 0.8719522041014048
+            pos_frac: 0.1280477958985952
+            pos_weight: 6.809583858764187
+            total: 6193
+        NR-ER-LBD:
+            neg_frac: 0.9496764917325665
+            pos_frac: 0.0503235082674335
+            pos_weight: 18.87142857142857
+            total: 6955
+        NR-PPAR-gamma:
+            neg_frac: 0.9711627906976744
+            pos_frac: 0.02883720930232558
+            pos_weight: 33.67741935483871
+            total: 6450
+        SR-ARE:
+            neg_frac: 0.838477366255144
+            pos_frac: 0.16152263374485595
+            pos_weight: 5.191082802547771
+            total: 5832
+        SR-ATAD5:
+            neg_frac: 0.9626696832579186
+            pos_frac: 0.03733031674208145
+            pos_weight: 25.78787878787879
+            total: 7072
+        SR-HSE:
+            neg_frac: 0.9424771918973249
+            pos_frac: 0.05752280810267512
+            pos_weight: 16.384408602150536
+            total: 6467
+        SR-MMP:
+            neg_frac: 0.8419965576592082
+            pos_frac: 0.15800344234079175
+            pos_weight: 5.328976034858388
+            total: 5810
+        SR-p53:
+            neg_frac: 0.937555358724535
+            pos_frac: 0.062444641275465014
+            pos_weight: 15.01418439716312
+            total: 6774
+class_weights:
+    value: auto
+csv:
+    value: /srv/mjepa/data/tox21/data.csv
+dataset:
+    value: tox21
+devices:
+    value: 4
+dropout:
+    value: 0.2
+effective_gnn_source:
+    value: cli
+effective_gnn_type:
+    value: dmpnn
+encoder_lr:
+    value: 1e-05
+evaluation_mode:
+    value: hybrid
+finetune_epochs:
+    value: 100
+finetune_time_budget_mins:
+    value: 60
+full_finetune:
+    value: true
+gnn_type:
+    value: dmpnn
+head_lr:
+    value: 0.0003
+head_scheduler:
+    value: cosine
+hidden_dim:
+    value: 256
+hybrid_early_stop_min_epochs:
+    value: 57
+hybrid_freeze_epochs:
+    value: 15
+hybrid_lr_scheduler:
+    value: cosine
+hybrid_min_lr:
+    value: 1e-06
+hybrid_min_lr_ratio:
+    value: null
+hybrid_partial_epochs:
+    value: null
+hybrid_warmup_ratio:
+    value: 0.1
+layerwise_decay:
+    value: 0.8
+lr_scheduler:
+    value: cosine
+min_lr:
+    value: 1e-06
+min_lr_ratio:
+    value: null
+num_layers:
+    value: 4
+num_workers:
+    value: 16
+per_task_hparams:
+    value: /srv/mjepa/scripts/ci/per_task_hparams/tox21_hparams.yaml
+persistent_workers:
+    value: true
+pin_memory:
+    value: true
+pos_class_weight:
+    value: null
+prefetch_factor:
+    value: 4
+pretrain_epochs:
+    value: 2
+pretrain_lr:
+    value: 0.0001
+pretrain_time_budget_mins:
+    value: 90
+task:
+    value: NR-AR
+task_count:
+    value: 12
+tasks:
+    value:
+        - NR-AR
+        - NR-AR-LBD
+        - NR-AhR
+        - NR-Aromatase
+        - NR-ER
+        - NR-ER-LBD
+        - NR-PPAR-gamma
+        - SR-ARE
+        - SR-ATAD5
+        - SR-HSE
+        - SR-MMP
+        - SR-p53
+threshold_metric:
+    value: null
+tox21_head_batch_size:
+    value: 256
+triage_pct:
+    value: 0
+unfreeze_top_layers:
+    value: 2
+warmup_ratio:
+    value: 0.1
+weight_decay:
+    value: 0.0001

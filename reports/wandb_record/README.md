@@ -15,7 +15,11 @@ account tied to a university affiliation that is ending.
 | `tox21_run_candidates.csv` | The same, plus PR-AUC, Brier and ECE per assay, and the resolved config columns. |
 | `tox21_candidates.json` | The full `config` and `summaryMetrics` of those 76 runs, unabridged. |
 | `wandb_export_recent200.json` | The 200 newest runs in full, as exported. |
-| `tox21-hybrid-64dad328/` | One run's `config.yaml` (11,096 B, the resolved hyperparameters) and all 12 assays' per-molecule predictions, per-seed predictions and reliability bins. |
+| `PUBLISHED_TABLE_AUDIT.md` | Which run each published number comes from, and the discrepancy that found. |
+| `tox21_table2_corrected.csv` | Table 2 regenerated from the one run pair that reproduces the stated means. |
+| `tox21-hybrid-64dad328/` | **The published hybrid run.** `config.yaml` (11,096 B, the resolved hyperparameters) and all 12 assays' per-molecule predictions, per-seed predictions and reliability bins. |
+| `tox21-baseline-8b104ecf/` | The published supervised-from-scratch baseline, same contents. |
+| `tox21-hybrid-0fd4605e/`, `tox21-hybrid-174d366a/`, `tox21-baseline-83308b52/` | Same-config repeats. Table 2's rows trace to the first two; kept as the evidence for the audit and as a measure of run-to-run spread. |
 
 Regenerate the tables from any export with:
 
@@ -36,10 +40,26 @@ are recorded as gaps in `tox21_candidates.json`.
 Of the 6000, **76 report per-assay Tox21 metrics** and 49 report all twelve
 assays. The rest are sweep, grid and pretrain runs.
 
-## What this record does not settle
+## The published run IS here — identified 2026-12-16
 
-**No run in the export reaches the AUROC range usually seen in published Tox21
-GNN results.** Measured, not inferred:
+Against the accepted manuscript, `tox21-hybrid-64dad328` (with baseline
+`tox21-baseline-8b104ecf`) reproduces **all eight** aggregate means the abstract
+and Results state, to three decimal places. The published numbers are in the
+0.56–0.61 range, so reading (1) below — that the project held only CI runs — is
+**wrong**, and the reproduction has a real target config: `dmpnn`, hidden 256,
+4 layers, 100 fine-tune epochs.
+
+One discrepancy came out of the same comparison: **Table 2's per-assay rows are
+not from that run.** Rows 1–5 reproduce `tox21-hybrid-0fd4605e` and rows 6–12
+reproduce `tox21-hybrid-174d366a`, so six of its eight columns do not average to
+the means the text attributes to them. See **`PUBLISHED_TABLE_AUDIT.md`**, and
+`tox21_table2_corrected.csv` for the table regenerated from the single
+consistent pair.
+
+## What the raw numbers look like
+
+Kept because it is the context in which the above was found. Measured, not
+inferred:
 
 | | mean AUROC over the 12 assays |
 | --- | --- |
@@ -52,22 +72,21 @@ Per assay for `tox21-hybrid-64dad328`: NR-AhR 0.739 is the best and NR-ER-LBD
 **0.486** is below chance. Calibration is not uniformly good either — ECE
 reaches 0.214 on NR-ER.
 
-Two readings fit this, and the export cannot choose between them:
+Two readings fitted this before the manuscript was available, and reading 2 is
+the correct one:
 
-1. **The project holds only CI and reduced-budget runs.** The workflow behind
-   them is `scripts/ci/train_jepa_ci.yml`, and the pretrain budgets in it are 2
-   to 3 epochs. On that reading the manuscript's runs were never logged to W&B,
-   and the published numbers have **no surviving run record at all** — a larger
-   provenance gap than the missing weights.
-2. **The published numbers are in this range**, in which case
-   `tox21-hybrid-0fd4605e` or `64dad328` is the likely source and its config
-   (`dmpnn`, `hidden_dim` 256, 100 fine-tune epochs) is a real target for a
-   reproduction.
+1. ~~The project holds only CI and reduced-budget runs, so the manuscript's runs
+   were never logged to W&B.~~ **Ruled out** — the published means match runs
+   that are here.
+2. **The published numbers are in this range.** Confirmed: the abstract reports
+   mean ROC-AUC 0.561 → 0.609 and mean ECE 0.279 → 0.064, matched exactly by
+   `tox21-hybrid-64dad328` + `tox21-baseline-8b104ecf`.
 
-Deciding needs the published table, which is behind
-<https://doi.org/10.1021/acs.jcim.6c00828> and cannot be fetched from here.
-Compare `tox21_run_candidates.md` against it. **Until that comparison is made,
-no run in this directory should be described as the published run.**
+The low absolute values are a property of the published protocol, not evidence
+of a missing run: pretraining is capped at 2–3 epochs as a deliberate
+compute-matched screening budget, and the paper says so ("the absolute magnitude
+of proxy RMSE is not the object of interpretation") and treats scaffold-split
+Tox21 transfer, not leaderboard performance, as the claim.
 
 ## What it is good for regardless
 
