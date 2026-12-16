@@ -133,15 +133,14 @@ Also worth knowing before planning a sweep: of the two sweep ids the workflow
 pins, `ey6pd85u` has 17 runs and `ongqx38g` has **0 runs, state `PENDING`** —
 it never ran.
 
-Consequence, stated plainly: **a rerun from this commit alone is a new
-experiment, not a reproduction of the published numbers.** Export the run record
-first (command 4 above), then match the published ESOL/Tox21 table against the
-exported `summaryMetrics` to identify which of the 16,210 runs produced it, and
-rerun from *that* run's config. Matching is still to be done; the export makes
-it possible.
+Consequence, stated plainly: **a rerun from this commit's defaults alone would
+be a new experiment, not a reproduction of the published numbers.**
 
-Do the export while the `karthik-iyer-la-trobe-university` entity is still
-reachable.
+That is now avoidable. The export was done on 2026-12-16 and the published run
+identified: `tox21-hybrid-64dad328`, whose resolved `config.yaml` is committed
+at `reports/wandb_record/tox21-hybrid-64dad328/config.yaml`. Supply those values
+via `extra_env` at step 3 rather than letting the stage defaults apply, and the
+rerun targets the published configuration instead of the repository's.
 
 ## Were the old weights ever exported? No.
 
@@ -204,32 +203,37 @@ stage evaluates the frozen encoder and fine-tunes nothing.
 
 ## What a rerun can and cannot claim
 
-Both routes back to the published results are now closed:
+One route back to the published results is closed, one is open:
 
 | route | status |
 | --- | --- |
 | The weights themselves | **Gone.** The Vast instances no longer exist (author, 2026-12-16), and nothing was ever exported — see above. |
-| The config that produced them | **Partly unknowable from the repository.** 22 values including the architecture are `bestcfg_only`, and the author cannot identify the published run from memory. |
+| The config that produced them | **Recovered, 2026-12-16.** The published run is `tox21-hybrid-64dad328` with baseline `tox21-baseline-8b104ecf`: `dmpnn`, hidden 256, 4 layers, 100 fine-tune epochs, `encoder_lr` 1e-05, `head_lr` 3e-04. Identified by matching the manuscript's eight aggregate means; see `reports/wandb_record/PUBLISHED_TABLE_AUDIT.md`. |
+| The published run's predictions | **Archived.** All 12 assays, per-molecule and per-seed, for both runs. |
 
-So a rerun **can** claim: *this architecture and recipe, at this commit, with
-these seeds and these split ids, produces these numbers, and here are the
-hash-verified checkpoints that produce them.* That is a complete, checkable
-result and it is what this archive is built to deliver.
+So a rerun now has a real target, and it **can** claim to be a reproduction
+attempt of a named run under a known config, with hash-verified checkpoints
+this time. That is what this archive is built to deliver.
 
-A rerun **cannot** claim to reproduce the published ESOL/Tox21 table. If the new
-numbers differ from the published ones, there is no way to attribute the
-difference — seed variance, a different `gnn_type`, a 30-epoch versus 100-epoch
-schedule, all are live explanations and none can be excluded. Report the new
-numbers as an independent re-measurement and say so in any text that carries
-them. Do not present them as a reproduction, and do not quietly replace the
-published values with them.
+Three things still constrain what it may say:
 
-One thing could still change this: the published table's values matched against
-the `summaryMetrics` exported by command 4. The author cannot do that matching
-from memory, but anyone holding the paper can, and the numbers are printed in
-it. If a run matches, rerun from *that* config and the rerun becomes a genuine
-reproduction attempt. If none matches, it stays a re-measurement — which is a
-valid result, not a failure.
+1. **Compare against `reports/wandb_record/tox21_table2_corrected.csv`, not
+   published Table 2.** The published per-assay column mixes two
+   identically-configured repeats, so a rerun scored against it would appear to
+   miss on NR-PPAR-γ, SR-ARE and NR-AR-LBD for reasons unrelated to the rerun.
+2. **Expect run-to-run spread to dominate small per-assay effects.** Three
+   repeats of this config differ by up to 0.087 ROC-AUC on one assay. A single
+   rerun landing near, but not on, a published per-assay value is the expected
+   outcome, not a failure to reproduce. Run enough repeats to say which.
+3. **The paper stands as published.** A rerun is new work that cites it; it does
+   not revise it, and nothing here is a proposed edit to it.
+
+Much of what a rerun was wanted for no longer needs one: every
+prediction-derived quantity (ROC, PR, Brier, ECE, reliability curves, the
+per-assay tables) is recomputable from the archived predictions with
+`tools/archive/recompute_from_predictions.py`. Only Integrated Gradients, the
+motif coherence built on it, and anything on new molecules or splits needs the
+weights back.
 
 ## Order of work
 
@@ -244,20 +248,13 @@ Only the last costs GPU money.
 1. ~~Export the W&B run record~~ **Done, 2026-12-16.** 6000 runs pulled and the
    surviving part committed to `reports/wandb_record/`, including one run's
    resolved `config.yaml` and all 12 assays' per-molecule predictions. Read
-   that directory's README before step 2: no run in the export reaches the
-   AUROC range usually seen in published Tox21 work, which may mean the
-   manuscript's runs were never logged there at all.
-2. **Identify the published run — or accept that the rerun is a
-   re-measurement.** Match the ESOL/Tox21 numbers in
-   <https://doi.org/10.1021/acs.jcim.6c00828> against the exported
-   `summaryMetrics`. The author cannot identify the run from memory, and
-   pubs.acs.org blocks automated fetches, so this needs a person with the paper
-   in front of them — the table to compare against is
-   `reports/wandb_record/tox21_run_candidates.md`, 76 runs with per-assay
-   AUROC. It is *not* a blocker: steps 3–5 can run without it, and
-   *What a rerun can and cannot claim* above says what the results may then be
-   called. Doing it only upgrades the rerun from a re-measurement to a
-   reproduction attempt. *Not done.*
+   that directory's README: it holds the published run's config and both the
+   hybrid and baseline runs' per-molecule predictions.
+2. ~~Identify the published run.~~ **Done, 2026-12-16**, once the author
+   supplied the accepted manuscript. It is `tox21-hybrid-64dad328` with
+   baseline `tox21-baseline-8b104ecf`; all eight aggregate means match to three
+   decimals. Re-check at any time with
+   `python tools/archive/verify_published_table.py`.
 2b. **Decide what actually needs a rerun.** Metrics, calibration and the
    per-assay tables can be recomputed from the downloaded per-molecule scores.
    Only attribution work (IG, motif coherence) and anything on new molecules or

@@ -1,7 +1,8 @@
 # Audit: the published Tox21 table against the surviving run record
 
 **Status: a reproducible discrepancy, found 2026-12-16. The aggregate claims
-hold. Several per-assay claims do not.**
+hold. Several per-assay claims do not. The paper is published and is not being
+changed — this is the provenance record for work that follows it.**
 
 Reproduce with:
 
@@ -87,16 +88,36 @@ Run-to-run spread at a fixed config is itself large on some assays —
 NR-ER-LBD 0.486–0.545, SR-ARE 0.532–0.619, SR-MMP 0.554–0.593 across the three
 repeats — which is worth reporting whatever is done about the table.
 
-## What to do
+## What this is for
+
+**The paper is published and is not being changed.** This audit is not a list of
+edits; it is the provenance record for work that comes *after* the paper, and it
+exists so that nobody — including a future reproduction — silently inherits a
+per-assay number that no single run produces.
 
 `tox21_table2_corrected.csv` is Table 2 regenerated from the single consistent
 pair. Its mean row is 0.5609 / 0.6086 / 0.1355 / 0.1615 / 0.1930 / 0.1246 /
 0.2794 / 0.0637, which rounds to exactly the eight numbers the abstract states.
-Substituting it makes the table and the text agree, and requires no retraining:
-every number comes from predictions archived in this directory.
+Every value comes from predictions archived in this directory, so it needs no
+retraining.
 
-The per-assay narrative in Results needs rewriting against the corrected
-column — in particular the NR-PPAR-γ sentence and the 11/12 count.
+Three practical consequences:
+
+1. **Use the corrected column, not published Table 2, as the reproduction
+   target.** A rerun compared against the published per-assay column would be
+   scored against a mixture of two runs, and would appear to fail on NR-PPAR-γ,
+   SR-ARE and NR-AR-LBD for reasons that have nothing to do with the rerun.
+2. **Do not carry the per-assay claims forward.** Any follow-up work, talk or
+   grant text that repeats "largest gain on NR-PPAR-γ, ΔROC-AUC ≈ +0.21" would
+   be propagating the artifact rather than citing the paper's own run. The
+   aggregate claims carry forward safely — they are sound and traceable.
+3. **Report run-to-run spread in anything new.** Three identically configured
+   repeats differ by up to 0.087 ROC-AUC on a single assay, which is larger than
+   most of the per-assay effects discussed. Single-run per-assay numbers at
+   three decimal places are not stable at this budget.
+
+Whether a correction notice to the journal is warranted is the authors' call and
+is deliberately not argued here.
 
 ## Caveat on provenance of the published values
 
