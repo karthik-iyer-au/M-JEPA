@@ -259,11 +259,30 @@ Only the last costs GPU money.
    per-assay tables can be recomputed from the downloaded per-molecule scores.
    Only attribution work (IG, motif coherence) and anything on new molecules or
    splits needs the weights.
-3. **Pin** (command 1) with that run's config supplied via `extra_env`, and
-   check `unpinnable` is empty.
-4. **Prove the archive works on the GPU box** (command 2), with the real
-   `--archive-root` on the persistent volume. If this fails, nothing after it
-   is worth paying for.
+3. ~~Pin with that run's config.~~ **Done, 2026-12-16.** The 22 unpinnable
+   values are recovered from the archived run records by
+   `python tools/archive/published_config.py`, which writes
+   `reports/wandb_record/published_config.json` and exits non-zero if the
+   recovered values stop matching manuscript Table S16. Note it takes **two**
+   runs: `pretrain-67eb7b94` fixes masking and the objective,
+   `tox21-hybrid-64dad328` fixes the fine-tuning recipe.
+4. **Prove the archive.** Half done.
+   - *Architecture:* **done.** `roundtrip` now passes 18/18 on the published
+     `dmpnn` 256/4, and on `mpnn`, `gcn`, `gat`, `gine` and `attentivefp`.
+     Three of those could not be built by the proof before 2026-12-16.
+   - *Durable storage:* **not done, and it cannot be done from here.** The
+     passing run used `--allow-ephemeral-root` because no persistent volume
+     exists in this environment. Before paying for anything, rerun on the GPU
+     box **without** that flag and with the real `--archive-root`:
+
+     ```bash
+     PYTHONPATH=. python -m tools.archive.roundtrip \
+       --archive-root <persistent-volume>/archive \
+       --gnn-type dmpnn --hidden-dim 256 --num-layers 4 \
+       --report proof.json
+     ```
+
+     If that fails, nothing after it is worth paying for.
 5. **Run.** Archive each pretrained encoder and each fine-tuned checkpoint as it
    is produced, not at the end — a reclaimed instance takes everything still on
    local disk.
