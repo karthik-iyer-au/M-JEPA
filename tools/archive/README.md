@@ -6,8 +6,8 @@ check here is cheaper to fail now than to discover later.
 
 ## Why this exists
 
-The manuscript-run weights for this project are not recoverable from anything
-reachable from the repository. The audit behind that statement:
+The manuscript-run weights for this project are not recoverable. The audit
+behind that statement:
 
 | Place checked | Result |
 | --- | --- |
@@ -17,6 +17,7 @@ reachable from the repository. The audit behind that statement:
 | Git LFS | `.gitattributes` tracks `*.parquet` only. No weights. |
 | Off-instance upload in the code | None. A search for `s3://`, `gs://`, `boto3`, `google.cloud.storage`, `huggingface_hub`, `wandb.Artifact`, `log_artifact`, `rclone`, `azure` across the tree matches one file, `reports/REPORTING_DIAGNOSTICS.md`, and only about W&B *reports*. The `wandb-history` and `wandb-events` artifacts that do exist in the project are created by the W&B client itself, not by this code, and hold run history, not weights. |
 | Checkpoint paths in the code | `ckpts/pretrain`, `outputs/grid_ckpts`, `outputs/sweep_ckpts`, `${PRETRAIN_DIR}/encoder.pt` — all relative, all local to a Vast.ai instance that no longer exists. |
+| The Vast.ai volume (`/data/mjepa/experiments/<run-id>`) | **Gone.** The instances no longer exist (author, 2026-12-16), so the volume cannot be mounted or listed. This was the last remaining place the weights could have been, and it closes the audit. |
 | W&B (`karthik-iyer-la-trobe-university/m-jepa`) | **Measured, not assumed:** `python -m tools.archive.wandb_export --verdict` inspected 163 runs across the pretrain, finetune, tox21, grid and sweep stages — 1,791 attached files, **0 with a weight extension**. W&B stores `config.yaml`, `output.log`, `wandb-metadata.json`, per-assay score CSVs and its own history/event artifacts. No `encoder.pt`, no `model` or `checkpoint` artifact type. |
 
 The weights are gone. A reproduction run is the only way to get them back.
@@ -105,7 +106,7 @@ recomputing them, so the chosen values exist only in W&B. Note also that
 *and* are declared `bestcfg_only`; which of the two won is not determinable from
 the repository.
 
-### The gap is real, and the W&B record closes it
+### The gap is real, and only the W&B record can close it
 
 The exported config of the newest finished `tox21-hybrid` run
 (`tox21-hybrid-64dad328`, 2026-01-17) does **not** match the repository's
@@ -154,15 +155,16 @@ that the Tox21 numbers were printed, not that the model behind them survived.**
 
 That is now gated. See *Requiring the weights* below.
 
-### Checking the old Vast volume
+### The old Vast volume is gone
 
-The place to look is `/data/mjepa/experiments/<paper workflow run id>` on the
-Vast volume, with the run id taken from the W&B `m-jepa` project, which groups
-runs by it.
+The place to look would have been
+`/data/mjepa/experiments/<paper workflow run id>` on the Vast volume. **Those
+instances no longer exist** (author, 2026-12-16), so the volume cannot be
+checked and the published weights are not recoverable. This section is kept as
+the record of why, not as a task.
 
-**This has not been verified, and cannot be from a cloud session.** A path of
-that name does exist inside the development container, which is misleading, so
-for the avoidance of a false positive:
+One false positive to rule out, because a future session will hit it: a path of
+that name *does* exist inside the development container.
 
 ```
 $ findmnt -T /data
@@ -174,23 +176,12 @@ TARGET SOURCE   FSTYPE OPTIONS
 `experiments/` subdirectories are named with Unix timestamps from the current
 day and were still being created while the test suite ran; they are this
 repository's test fixtures. A recursive search for `*.pt`, `*.ckpt` and
-`*.safetensors` anywhere under `/data` returns **zero files**. None of this says
-anything about the real volume.
+`*.safetensors` anywhere under `/data` returns **zero files**. Finding that path
+is not finding the archive.
 
-To check the real one, from a host that can reach the Vast machine — the same
-credentials the collector uses (`VAST_USER`, `VAST_HOST`, `VAST_PORT`,
-`EXPERIMENTS_ROOT`):
-
-```bash
-ssh -p "$VAST_PORT" "$VAST_USER@$VAST_HOST" \
-  "ls -la '${EXPERIMENTS_ROOT%/}/<run-id>/finetune' && \
-   find '${EXPERIMENTS_ROOT%/}/<run-id>' -name '*.pt' -printf '%s\t%p\n' | sort -n"
-```
-
-If checkpoints are there, archive them with `manifest` and verify before
-spending anything on compute. If they are not, the published weights are gone
-and a reproduction is a new experiment — see the section above on why that is
-true of the config as well.
+The consequence: there is nothing to archive and re-evaluate, so the cheap path
+is closed and a rerun is the only path. See *What a rerun can and cannot claim*
+below for what that rerun is allowed to say.
 
 ### Requiring the weights
 
@@ -211,25 +202,57 @@ failed transfer that left a short file in place. `TOX21_REQUIRE_WEIGHTS=0`
 downgrades the gate to a warning, and the `baseline` stage sets it, because that
 stage evaluates the frozen encoder and fine-tunes nothing.
 
+## What a rerun can and cannot claim
+
+Both routes back to the published results are now closed:
+
+| route | status |
+| --- | --- |
+| The weights themselves | **Gone.** The Vast instances no longer exist (author, 2026-12-16), and nothing was ever exported — see above. |
+| The config that produced them | **Partly unknowable from the repository.** 22 values including the architecture are `bestcfg_only`, and the author cannot identify the published run from memory. |
+
+So a rerun **can** claim: *this architecture and recipe, at this commit, with
+these seeds and these split ids, produces these numbers, and here are the
+hash-verified checkpoints that produce them.* That is a complete, checkable
+result and it is what this archive is built to deliver.
+
+A rerun **cannot** claim to reproduce the published ESOL/Tox21 table. If the new
+numbers differ from the published ones, there is no way to attribute the
+difference — seed variance, a different `gnn_type`, a 30-epoch versus 100-epoch
+schedule, all are live explanations and none can be excluded. Report the new
+numbers as an independent re-measurement and say so in any text that carries
+them. Do not present them as a reproduction, and do not quietly replace the
+published values with them.
+
+One thing could still change this: the published table's values matched against
+the `summaryMetrics` exported by command 4. The author cannot do that matching
+from memory, but anyone holding the paper can, and the numbers are printed in
+it. If a run matches, rerun from *that* config and the rerun becomes a genuine
+reproduction attempt. If none matches, it stays a re-measurement — which is a
+valid result, not a failure.
+
 ## Order of work
 
 Each step is cheap and the next one depends on it, so run them in this order.
 Only the last costs GPU money.
 
-0. **Look for the old weights before anything else.** Check
-   `/data/mjepa/experiments/<run-id>/finetune` on the Vast volume (see *Checking
-   the old Vast volume* above for the exact command). If the checkpoints are
-   intact, archiving and re-evaluating them costs almost nothing and makes
-   steps 3–5 unnecessary. *Not yet verified — it cannot be done from a cloud
-   session, and the `/data/mjepa/experiments` path visible in the development
-   container is test debris on the container's own disk, not that volume.*
+0. ~~Look for the old weights first.~~ **Closed.** The Vast instances that held
+   them are gone (author, 2026-12-16), so there is nothing to recover and
+   steps 3–5 are the only path. Do not spend time re-checking
+   `/data/mjepa/experiments` from a container; see *The old Vast volume is
+   gone* above for why that path looks like a hit and is not.
 1. **Export the W&B run record** (command 4). Minutes, no GPU. It is the only
    surviving copy of the published hyperparameters and the per-assay scores,
    and it sits under a university entity.
-2. **Identify the published run.** Match the ESOL/Tox21 numbers in
+2. **Identify the published run — or accept that the rerun is a
+   re-measurement.** Match the ESOL/Tox21 numbers in
    <https://doi.org/10.1021/acs.jcim.6c00828> against the exported
-   `summaryMetrics`. Until this is done, "reproduce the paper" has no target
-   config. *Not yet done.*
+   `summaryMetrics`. The author cannot identify the run from memory, and
+   pubs.acs.org blocks automated fetches, so this needs a person with the paper
+   in front of them. It is *not* a blocker: steps 3–5 can run without it, and
+   *What a rerun can and cannot claim* above says what the results may then be
+   called. Doing it only upgrades the rerun from a re-measurement to a
+   reproduction attempt. *Not done.*
 2b. **Decide what actually needs a rerun.** Metrics, calibration and the
    per-assay tables can be recomputed from the downloaded per-molecule scores.
    Only attribution work (IG, motif coherence) and anything on new molecules or
