@@ -1,0 +1,121 @@
+{
+  "os": "Linux-6.8.0-40-generic-x86_64-with-glibc2.39",
+  "python": "CPython 3.10.19",
+  "startedAt": "2026-01-14T04:06:25.144934Z",
+  "args": [
+    "pretrain",
+    "--cache-dir",
+    "/data/mjepa/cache/graphs_10m",
+    "--unlabeled-dir",
+    "/srv/mjepa/data/ZINC-canonicalized",
+    "--plot-dir",
+    "/data/mjepa/cache/pretrain/plots",
+    "--ckpt-dir",
+    "/data/mjepa/cache/pretrain",
+    "--save-every",
+    "1",
+    "--pretrain-epochs",
+    "70",
+    "--sample-unlabeled",
+    "10000000",
+    "--stream-chunk-size",
+    "50000",
+    "--n-rows-per-file",
+    "50000",
+    "--output",
+    "/data/mjepa/cache/pretrain/encoder.pt",
+    "--force-tqdm",
+    "--use-wandb",
+    "--num-workers",
+    "16",
+    "--prefetch-factor",
+    "4",
+    "--persistent-workers",
+    "1",
+    "--pin-memory",
+    "1",
+    "--bf16",
+    "1",
+    "--devices",
+    "4",
+    "--device",
+    "cuda",
+    "--lr",
+    "0.001",
+    "--gnn-type",
+    "dmpnn",
+    "--hidden-dim",
+    "256",
+    "--num-layers",
+    "4",
+    "--ema-decay",
+    "0.9521066342390598",
+    "--contiguity",
+    "0",
+    "--add-3d",
+    "0",
+    "--temperature",
+    "0.1",
+    "--mask-ratio",
+    "0.15113563080569645",
+    "--batch-size",
+    "256",
+    "--epochs",
+    "2"
+  ],
+  "program": "/srv/mjepa/scripts/train_jepa.py",
+  "codePath": "scripts/train_jepa.py",
+  "codePathLocal": "scripts/train_jepa.py",
+  "git": {
+    "remote": "git@github.com:Kar488/M-JEPA.git"
+  },
+  "email": "karthik.iyer@hotmail.com",
+  "root": "/data/mjepa/wandb",
+  "host": "2a2a9143d31a",
+  "executable": "/data/mjepa/micromamba/envs/mjepa/bin/python",
+  "cpu_count": 128,
+  "cpu_count_logical": 255,
+  "gpu": "NVIDIA GeForce RTX 4090",
+  "gpu_count": 4,
+  "disk": {
+    "/": {
+      "total": "1123133947904",
+      "used": "182650101760"
+    }
+  },
+  "memory": {
+    "total": "2151605088256"
+  },
+  "gpu_nvidia": [
+    {
+      "name": "NVIDIA GeForce RTX 4090",
+      "memoryTotal": "25757220864",
+      "cudaCores": 16384,
+      "architecture": "Ada",
+      "uuid": "GPU-162d4965-6cf3-888f-717d-ae0eeb9cef07"
+    },
+    {
+      "name": "NVIDIA GeForce RTX 4090",
+      "memoryTotal": "25757220864",
+      "cudaCores": 16384,
+      "architecture": "Ada",
+      "uuid": "GPU-377f93d1-32cd-1de7-c368-9a52b0cb1a40"
+    },
+    {
+      "name": "NVIDIA GeForce RTX 4090",
+      "memoryTotal": "25757220864",
+      "cudaCores": 16384,
+      "architecture": "Ada",
+      "uuid": "GPU-2e20215d-6db8-0469-0a97-20b348f5ba07"
+    },
+    {
+      "name": "NVIDIA GeForce RTX 4090",
+      "memoryTotal": "25757220864",
+      "cudaCores": 16384,
+      "architecture": "Ada",
+      "uuid": "GPU-e3a70de3-fe60-2159-22fc-84de7810a9ae"
+    }
+  ],
+  "cudaVersion": "12.6",
+  "writerId": "nkleokw4tn356vcmapze8lwod1r043t8"
+}

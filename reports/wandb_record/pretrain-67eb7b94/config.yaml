@@ -1,0 +1,168 @@
+_wandb:
+    value:
+        cli_version: 0.24.0
+        e:
+            6sly6qlpwcecoyu0qyct04hr6i0q6157:
+                args:
+                    - pretrain
+                    - --cache-dir
+                    - /data/mjepa/cache/graphs_10m
+                    - --unlabeled-dir
+                    - /srv/mjepa/data/ZINC-canonicalized
+                    - --plot-dir
+                    - /data/mjepa/cache/pretrain/plots
+                    - --ckpt-dir
+                    - /data/mjepa/cache/pretrain
+                    - --save-every
+                    - "1"
+                    - --pretrain-epochs
+                    - "70"
+                    - --sample-unlabeled
+                    - "10000000"
+                    - --stream-chunk-size
+                    - "50000"
+                    - --n-rows-per-file
+                    - "50000"
+                    - --output
+                    - /data/mjepa/cache/pretrain/encoder.pt
+                    - --force-tqdm
+                    - --use-wandb
+                    - --num-workers
+                    - "16"
+                    - --prefetch-factor
+                    - "4"
+                    - --persistent-workers
+                    - "1"
+                    - --pin-memory
+                    - "1"
+                    - --bf16
+                    - "1"
+                    - --devices
+                    - "4"
+                    - --device
+                    - cuda
+                    - --lr
+                    - "0.001"
+                    - --gnn-type
+                    - dmpnn
+                    - --hidden-dim
+                    - "256"
+                    - --num-layers
+                    - "4"
+                    - --ema-decay
+                    - "0.9521066342390598"
+                    - --contiguity
+                    - "0"
+                    - --add-3d
+                    - "0"
+                    - --temperature
+                    - "0.1"
+                    - --mask-ratio
+                    - "0.15113563080569645"
+                    - --batch-size
+                    - "256"
+                    - --epochs
+                    - "2"
+                codePath: scripts/train_jepa.py
+                codePathLocal: scripts/train_jepa.py
+                cpu_count: 128
+                cpu_count_logical: 255
+                cudaVersion: "12.6"
+                disk:
+                    /:
+                        total: "1123133947904"
+                        used: "210898059264"
+                email: karthik.iyer@hotmail.com
+                executable: /data/mjepa/micromamba/envs/mjepa/bin/python
+                git:
+                    remote: git@github.com:Kar488/M-JEPA.git
+                gpu: NVIDIA GeForce RTX 4090
+                gpu_count: 4
+                gpu_nvidia:
+                    - architecture: Ada
+                      cudaCores: 16384
+                      memoryTotal: "25757220864"
+                      name: NVIDIA GeForce RTX 4090
+                      uuid: GPU-162d4965-6cf3-888f-717d-ae0eeb9cef07
+                    - architecture: Ada
+                      cudaCores: 16384
+                      memoryTotal: "25757220864"
+                      name: NVIDIA GeForce RTX 4090
+                      uuid: GPU-377f93d1-32cd-1de7-c368-9a52b0cb1a40
+                    - architecture: Ada
+                      cudaCores: 16384
+                      memoryTotal: "25757220864"
+                      name: NVIDIA GeForce RTX 4090
+                      uuid: GPU-2e20215d-6db8-0469-0a97-20b348f5ba07
+                    - architecture: Ada
+                      cudaCores: 16384
+                      memoryTotal: "25757220864"
+                      name: NVIDIA GeForce RTX 4090
+                      uuid: GPU-e3a70de3-fe60-2159-22fc-84de7810a9ae
+                host: 2a2a9143d31a
+                memory:
+                    total: "2151605088256"
+                os: Linux-6.8.0-40-generic-x86_64-with-glibc2.39
+                program: /srv/mjepa/scripts/train_jepa.py
+                python: CPython 3.10.19
+                root: /data/mjepa/wandb
+                startedAt: "2026-01-15T04:57:34.601278Z"
+                writerId: 6sly6qlpwcecoyu0qyct04hr6i0q6157
+        m: []
+        python_version: 3.10.19
+        t:
+            "1":
+                - 1
+                - 5
+                - 53
+                - 77
+            "2":
+                - 1
+                - 5
+                - 53
+                - 77
+            "3":
+                - 2
+                - 5
+                - 13
+                - 14
+                - 16
+                - 62
+            "4": 3.10.19
+            "5": 0.24.0
+            "10":
+                - 20
+            "12": 0.24.0
+            "13": linux-x86_64
+batch_size:
+    value: 256
+contiguous:
+    value: false
+contrastive:
+    value: false
+effective_gnn_source:
+    value: cli
+effective_gnn_type:
+    value: dmpnn
+ema_decay:
+    value: 0.9521066342390598
+epochs:
+    value: 70
+gnn_type:
+    value: dmpnn
+hidden_dim:
+    value: 256
+lr:
+    value: 0.001
+mask_ratio:
+    value: 0.15113563080569645
+method:
+    value: jepa
+num_layers:
+    value: 4
+pretrain_epochs:
+    value: 70
+temperature:
+    value: 0.1
+unlabeled_dir:
+    value: /srv/mjepa/data/ZINC-canonicalized

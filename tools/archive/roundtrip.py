@@ -52,6 +52,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import inspect
 import json
 import os
 import subprocess
@@ -268,6 +269,23 @@ def _hash_floats(values: Sequence[float]) -> str:
     return digest.hexdigest()
 
 
+def _encoder_takes_graphdata(encoder: nn.Module) -> bool:
+    """Which calling convention does this encoder use?
+
+    The repository has two. ``GNNEncoder`` (mpnn, gcn, gat) takes
+    ``(x, adj)``; the edge-aware family (gine, dmpnn, attentivefp, schnet3d)
+    takes a single ``GraphData``. Dispatching on the signature rather than on a
+    hard-coded list of names means a backbone added later is handled without
+    silently taking the wrong branch.
+    """
+
+    params = [
+        p for name, p in inspect.signature(encoder.forward).parameters.items()
+        if name != "self" and p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)
+    ]
+    return len(params) == 1
+
+
 class ProofModel(nn.Module):
     """Repository encoder + mean pooling + linear head.
 
@@ -277,18 +295,35 @@ class ProofModel(nn.Module):
     contract, not about the fine-tuning recipe.
     """
 
-    def __init__(self, input_dim: int, hidden_dim: int, num_layers: int, gnn_type: str) -> None:
+    def __init__(
+        self,
+        input_dim: int,
+        hidden_dim: int,
+        num_layers: int,
+        gnn_type: str,
+        edge_dim: int | None = None,
+    ) -> None:
         super().__init__()
+        # Edge-aware backbones (dmpnn, gine, attentivefp) refuse to build
+        # without edge_dim, so the proof could not cover the published
+        # architecture at all until this was threaded through.
+        kwargs = {"edge_dim": edge_dim} if edge_dim is not None else {}
         self.encoder = build_encoder(
             gnn_type=gnn_type,
             input_dim=input_dim,
             hidden_dim=hidden_dim,
             num_layers=num_layers,
+            **kwargs,
         )
         self.head = nn.Linear(hidden_dim, 1)
+        self._takes_graphdata = _encoder_takes_graphdata(self.encoder)
 
-    def forward(self, x: torch.Tensor, adj: torch.Tensor) -> torch.Tensor:
-        node_emb = self.encoder(x, adj)
+    def forward(self, graph: "GraphData") -> torch.Tensor:
+        if self._takes_graphdata:
+            node_emb = self.encoder(graph)
+        else:
+            x, adj = graph.to_tensors()
+            node_emb = self.encoder(x, adj)
         graph_emb = node_emb.mean(dim=0, keepdim=True)
         return self.head(graph_emb).squeeze(-1)
 
@@ -325,25 +360,24 @@ def load_molecules(cfg: ProofConfig) -> tuple[list[str], list[float], list[tuple
 
     smiles: list[str] = []
     labels: list[float] = []
-    graphs: list[tuple] = []
+    graphs: list = []
     for raw_smiles, label in zip(frame[smiles_col].astype(str), frame[cfg.assay].astype(float)):
         try:
             graph = GraphDataset.smiles_to_graph(raw_smiles, add_3d=False)
-            tensors = graph.to_tensors()
         except Exception:
             continue
-        if tensors[0].shape[0] == 0:
+        if graph.x.shape[0] == 0:
             continue
         smiles.append(raw_smiles)
         labels.append(float(label))
-        graphs.append(tensors)
+        graphs.append(graph)
 
     if not smiles:
         raise RuntimeError(f"no molecules featurised from {cfg.csv}")
     return smiles, labels, graphs
 
 
-def collect_logits(model: nn.Module, graphs: Sequence[tuple]) -> list[float]:
+def collect_logits(model: nn.Module, graphs: Sequence) -> list[float]:
     """Score every graph and return the raw logits.
 
     Separate from :func:`evaluate` because the calibrator needs the logits
@@ -353,13 +387,13 @@ def collect_logits(model: nn.Module, graphs: Sequence[tuple]) -> list[float]:
     model.eval()
     out: list[float] = []
     with torch.no_grad():
-        for x, adj in graphs:
-            out.append(float(model(x, adj).item()))
+        for graph in graphs:
+            out.append(float(model(graph).item()))
     return out
 
 
 def evaluate(
-    model: nn.Module, graphs: Sequence[tuple], labels: Sequence[float]
+    model: nn.Module, graphs: Sequence, labels: Sequence[float]
 ) -> dict[str, Any]:
     """Score a split and return metrics plus a hash of the raw logits.
 
@@ -371,8 +405,8 @@ def evaluate(
     model.eval()
     logits: list[float] = []
     with torch.no_grad():
-        for x, adj in graphs:
-            logits.append(float(model(x, adj).item()))
+        for graph in graphs:
+            logits.append(float(model(graph).item()))
 
     digest = hashlib.sha256()
     for value in logits:
@@ -402,7 +436,7 @@ def evaluate(
     return metrics
 
 
-def _train(model: nn.Module, graphs: Sequence[tuple], labels: Sequence[float], cfg: ProofConfig) -> None:
+def _train(model: nn.Module, graphs: Sequence, labels: Sequence[float], cfg: ProofConfig) -> None:
     """A few real optimisation steps, so the saved weights are not the init."""
 
     optimiser = torch.optim.Adam(model.parameters(), lr=cfg.lr)
@@ -415,7 +449,7 @@ def _train(model: nn.Module, graphs: Sequence[tuple], labels: Sequence[float], c
         for start in range(0, len(order), cfg.batch_size):
             batch = order[start : start + cfg.batch_size]
             optimiser.zero_grad()
-            preds = torch.cat([model(*graphs[i]) for i in batch])
+            preds = torch.cat([model(graphs[i]) for i in batch])
             target = torch.tensor([labels[i] for i in batch], dtype=torch.float32)
             loss = loss_fn(preds, target)
             loss.backward()
@@ -504,8 +538,9 @@ def _restore_and_evaluate(archive_root: Path, manifest_path: Path, out_path: Pat
 
     payload = load_checkpoint(str(archive_root / ckpt_record.path))
 
-    input_dim = int(graphs[0][0].shape[1])
-    model = ProofModel(input_dim, cfg.hidden_dim, cfg.num_layers, cfg.gnn_type)
+    input_dim = int(graphs[0].x.shape[1])
+    edge_dim = int(graphs[0].edge_attr.shape[1]) if graphs[0].edge_attr is not None else None
+    model = ProofModel(input_dim, cfg.hidden_dim, cfg.num_layers, cfg.gnn_type, edge_dim)
     load_report = _restore_strict(model, payload)
     metrics = evaluate(model, test_graphs, test_labels)
 
@@ -585,8 +620,9 @@ def run_proof(
         for name, idx in splits.items()
     ]
 
-    input_dim = int(graphs[0][0].shape[1])
-    model = ProofModel(input_dim, cfg.hidden_dim, cfg.num_layers, cfg.gnn_type)
+    input_dim = int(graphs[0].x.shape[1])
+    edge_dim = int(graphs[0].edge_attr.shape[1]) if graphs[0].edge_attr is not None else None
+    model = ProofModel(input_dim, cfg.hidden_dim, cfg.num_layers, cfg.gnn_type, edge_dim)
     _train(model, [graphs[i] for i in train_idx], [labels[i] for i in train_idx], cfg)
 
     test_graphs = [graphs[i] for i in test_idx]
@@ -898,6 +934,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--max-molecules", type=int, default=400)
     parser.add_argument("--epochs", type=int, default=3)
     parser.add_argument("--hidden-dim", type=int, default=64)
+    # Exposed because the proof is only worth as much as the architecture it
+    # covers: the published run is dmpnn with 4 layers, and until these were
+    # settable the proof had only ever exercised the mpnn/3-layer default.
+    parser.add_argument(
+        "--gnn-type",
+        default="mpnn",
+        help="encoder backbone to archive and restore (the published run used dmpnn)",
+    )
+    parser.add_argument("--num-layers", type=int, default=3)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--report", help="write the proof report as JSON here")
     parser.add_argument(
@@ -925,6 +970,8 @@ def main(argv: list[str] | None = None) -> int:
         max_molecules=args.max_molecules,
         epochs=args.epochs,
         hidden_dim=args.hidden_dim,
+        num_layers=args.num_layers,
+        gnn_type=args.gnn_type,
         seed=args.seed,
     )
     try:

@@ -730,3 +730,68 @@ def test_download_refuses_a_run_whose_file_list_is_null(monkeypatch, tmp_path):
     )
     with pytest.raises(wandb_export.WandbError, match="no readable file list"):
         wandb_export.download_run_files("e", "p", "r", tmp_path)
+
+
+# ---------------------------------------------------------------------------
+# The proof is only worth as much as the architecture it covers.
+#
+# The published run is dmpnn with 4 layers. Until --gnn-type and --num-layers
+# were exposed and the proof switched from dense (x, adj) tuples to GraphData,
+# build_encoder raised "edge_dim is required for D-MPNN" and the proof could
+# not instantiate the published backbone at all -- so a green proof said
+# nothing about the checkpoint that was actually going to be archived.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("gnn_type", ["mpnn", "gcn", "gat", "gine", "dmpnn", "attentivefp"])
+def test_proof_model_builds_and_runs_for_every_backbone(gnn_type):
+    from data.mdataset import GraphDataset
+    from tools.archive.roundtrip import ProofModel
+
+    graph = GraphDataset.smiles_to_graph("CCOc1ccccc1N", add_3d=False)
+    edge_dim = int(graph.edge_attr.shape[1]) if graph.edge_attr is not None else None
+    model = ProofModel(int(graph.x.shape[1]), 32, 2, gnn_type, edge_dim)
+
+    out = model(graph)
+    assert out.shape == (1,), f"{gnn_type} did not produce one logit per graph"
+    assert torch.isfinite(out).all(), f"{gnn_type} produced a non-finite logit"
+
+
+def test_the_published_backbone_is_covered():
+    """dmpnn specifically: the architecture a reproduction will archive."""
+
+    from data.mdataset import GraphDataset
+    from tools.archive.roundtrip import ProofModel
+
+    graph = GraphDataset.smiles_to_graph("CCOc1ccccc1N", add_3d=False)
+    model = ProofModel(
+        int(graph.x.shape[1]), 256, 4, "dmpnn", int(graph.edge_attr.shape[1])
+    )
+    state = model.state_dict()
+    assert state, "the published backbone produced an empty state dict"
+
+    # The thing the archive actually round-trips must survive a strict reload.
+    clone = ProofModel(
+        int(graph.x.shape[1]), 256, 4, "dmpnn", int(graph.edge_attr.shape[1])
+    )
+    clone.load_state_dict(state, strict=True)
+    for (ka, va), (kb, vb) in zip(state.items(), clone.state_dict().items()):
+        assert ka == kb
+        assert torch.equal(va, vb), f"{ka} changed across a strict reload"
+
+
+def test_edge_aware_backbones_are_dispatched_by_signature_not_by_name():
+    """A backbone added later must not silently take the (x, adj) branch."""
+
+    from tools.archive.roundtrip import _encoder_takes_graphdata
+
+    class GraphDataStyle(torch.nn.Module):
+        def forward(self, g):  # one positional parameter
+            return g
+
+    class TensorStyle(torch.nn.Module):
+        def forward(self, x, adj=None, *, edge_index=None):  # two positional
+            return x
+
+    assert _encoder_takes_graphdata(GraphDataStyle()) is True
+    assert _encoder_takes_graphdata(TensorStyle()) is False
