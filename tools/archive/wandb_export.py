@@ -180,18 +180,19 @@ def weights_verdict(
 
     per_stage: dict[str, Any] = {}
     total_weight_files = 0
+    total_unreadable = 0
     for stage in WEIGHT_WRITING_STAGES:
         runs_seen = 0
         files_seen = 0
         weight_files: list[dict[str, Any]] = []
         example_names: set[str] = set()
+        unreadable: list[dict[str, Any]] = []
         try:
             for run in iter_runs(
                 entity, project, name_regex=stage, max_runs=runs_per_stage
             ):
                 runs_seen += 1
-                for edge in run["files"]["edges"]:
-                    node = edge["node"]
+                for node in _file_nodes(run, unreadable):
                     files_seen += 1
                     example_names.add(node["name"].split("/")[-1])
                     if _WEIGHT_RE.search(node["name"]):
@@ -206,16 +207,24 @@ def weights_verdict(
             per_stage[stage] = {"error": str(exc)}
             continue
         total_weight_files += len(weight_files)
+        total_unreadable += len(unreadable)
         per_stage[stage] = {
             "runs_inspected": runs_seen,
             "files_seen": files_seen,
             "weight_files": weight_files,
             "distinct_file_names": sorted(example_names)[:25],
+            "runs_with_unreadable_file_list": unreadable,
         }
     return {
         "weight_suffixes": list(WEIGHT_SUFFIXES),
         "total_weight_files_found": total_weight_files,
         "weights_recoverable_from_wandb": total_weight_files > 0,
+        # A verdict of "no weights" is only evidence if every file list was
+        # actually read. A run whose ``files`` came back null was not inspected,
+        # so finding nothing in it is not the same as it holding nothing.
+        "runs_with_unreadable_file_list": total_unreadable,
+        "verdict_is_complete": total_unreadable == 0
+        and all("error" not in s for s in per_stage.values()),
         "per_stage": per_stage,
     }
 
@@ -260,8 +269,14 @@ def download_run_files(
     target = Path(out_dir) / run_name
     records: list[dict[str, Any]] = []
     budget = max_bytes
-    for edge in run["files"]["edges"]:
-        node = edge["node"]
+    gaps: list[dict[str, Any]] = []
+    nodes = _file_nodes(run, gaps)
+    if gaps:
+        # Here a null file list is fatal rather than skippable: the caller named
+        # this run to get its files, so returning "0 files, all fine" would be a
+        # silent empty download.
+        raise WandbError(f"run {run_name!r} returned no readable file list: {gaps}")
+    for node in nodes:
         name = node["name"]
         if not any(name == p or name.startswith(p) for p in prefixes):
             continue
@@ -318,6 +333,31 @@ def _decode(value: Any) -> Any:
     return value
 
 
+def _file_nodes(run: dict[str, Any], errors: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Flatten a run's ``files`` connection, tolerating a null one.
+
+    W&B returns ``files: null`` for some runs on deeper pages rather than an
+    empty connection. Indexing it raised ``TypeError`` and aborted the whole
+    export, which is the opposite of what an export whose purpose is rescuing a
+    record should do: one unreadable file list must not cost the other runs.
+    The run is kept with an empty list and the gap is recorded.
+    """
+
+    files = run.get("files")
+    if not isinstance(files, dict):
+        errors.append({"run": run.get("name"), "files": f"unavailable ({files!r})"})
+        return []
+    edges = files.get("edges")
+    if not isinstance(edges, list):
+        errors.append({"run": run.get("name"), "files": f"no edges ({edges!r})"})
+        return []
+    nodes = []
+    for edge in edges:
+        if isinstance(edge, dict) and isinstance(edge.get("node"), dict):
+            nodes.append(edge["node"])
+    return nodes
+
+
 def export(
     out_dir: str | Path,
     *,
@@ -352,10 +392,21 @@ def export(
         for run in iter_runs(entity, project, max_runs=max_runs):
             run["config"] = _decode(run.get("config"))
             run["summaryMetrics"] = _decode(run.get("summaryMetrics"))
-            run["files"] = [e["node"] for e in run["files"]["edges"]]
+            run["files"] = _file_nodes(run, payload["errors"])
             runs.append(run)
     except WandbError as exc:
         payload["errors"].append({"runs_error": str(exc)})
+    except Exception as exc:  # noqa: BLE001 - keep the runs already collected
+        # Anything unexpected past this point would otherwise discard every run
+        # gathered so far. A partial export with the failure recorded is worth
+        # far more than a traceback, because the point of the export is to get
+        # the record out of an account whose access is ending.
+        payload["errors"].append(
+            {
+                "runs_error": f"{type(exc).__name__}: {exc}",
+                "runs_collected_before_failure": len(runs),
+            }
+        )
     payload["runs"] = runs
     payload["n_runs_exported"] = len(runs)
 

@@ -590,3 +590,143 @@ def test_download_raises_for_a_missing_run(monkeypatch, tmp_path):
     monkeypatch.setattr(wandb_export, "graphql", lambda *_a, **_k: {"project": {"run": None}})
     with pytest.raises(wandb_export.WandbError, match="not found"):
         wandb_export.download_run_files("e", "p", "ghost", tmp_path)
+
+
+# ---------------------------------------------------------------------------
+# A run whose ``files`` connection comes back null.
+#
+# W&B returns ``files: null`` for some runs on deeper pages. The export indexed
+# it unconditionally, so a single such run raised ``TypeError`` and discarded
+# every run already collected -- observed on a real 6000-run pull, which died
+# after roughly 200 runs. For an export whose whole purpose is rescuing a record
+# from an account that is going away, losing the pull to one bad row is the
+# worst possible failure mode.
+# ---------------------------------------------------------------------------
+
+
+def test_null_file_list_is_recorded_not_fatal():
+    from tools.archive.wandb_export import _file_nodes
+
+    gaps: list = []
+    assert _file_nodes({"name": "r1", "files": None}, gaps) == []
+    assert gaps == [{"run": "r1", "files": "unavailable (None)"}]
+
+
+def test_empty_file_list_is_not_reported_as_a_gap():
+    """A run that genuinely has no files is different from one we could not read."""
+
+    from tools.archive.wandb_export import _file_nodes
+
+    gaps: list = []
+    assert _file_nodes({"name": "r", "files": {"edges": []}}, gaps) == []
+    assert gaps == []
+
+
+def test_export_keeps_the_runs_collected_before_an_unexpected_failure(monkeypatch, tmp_path):
+    from tools.archive import wandb_export
+
+    good = {
+        "name": "ok",
+        "config": "{}",
+        "summaryMetrics": "{}",
+        "files": {"edges": [{"node": {"name": "config.yaml", "sizeBytes": 1}}]},
+    }
+
+    def _runs(*_a, **_k):
+        yield dict(good)
+        yield dict(good, name="ok2")
+        raise RuntimeError("page 3 exploded")
+
+    monkeypatch.setattr(wandb_export, "iter_runs", _runs)
+    monkeypatch.setattr(
+        wandb_export, "sweep_targets", lambda _e="push": {"entity": "e", "project": "p", "sweeps": []}
+    )
+    monkeypatch.setattr(wandb_export, "graphql", lambda *_a, **_k: {"project": {"id": "1"}})
+
+    payload = wandb_export.export(tmp_path, include_verdict=False)
+
+    assert payload["n_runs_exported"] == 2, "the two good runs must survive the failure"
+    assert [r["name"] for r in payload["runs"]] == ["ok", "ok2"]
+    err = [e for e in payload["errors"] if "runs_error" in e]
+    assert err and "page 3 exploded" in err[0]["runs_error"]
+    assert err[0]["runs_collected_before_failure"] == 2
+    assert (tmp_path / "wandb_export.json").exists(), "the partial export must still be written"
+
+
+def test_export_records_a_null_file_list_without_dropping_the_run(monkeypatch, tmp_path):
+    from tools.archive import wandb_export
+
+    monkeypatch.setattr(
+        wandb_export,
+        "iter_runs",
+        lambda *_a, **_k: iter(
+            [{"name": "blind", "config": "{}", "summaryMetrics": "{}", "files": None}]
+        ),
+    )
+    monkeypatch.setattr(
+        wandb_export, "sweep_targets", lambda _e="push": {"entity": "e", "project": "p", "sweeps": []}
+    )
+    monkeypatch.setattr(wandb_export, "graphql", lambda *_a, **_k: {"project": {"id": "1"}})
+
+    payload = wandb_export.export(tmp_path, include_verdict=False)
+
+    assert payload["n_runs_exported"] == 1
+    assert payload["runs"][0]["files"] == []
+    assert {"run": "blind", "files": "unavailable (None)"} in payload["errors"]
+
+
+def test_a_no_weights_verdict_says_whether_it_actually_read_everything(monkeypatch):
+    """0 weight files found is only evidence if every file list was readable."""
+
+    from tools.archive import wandb_export
+
+    monkeypatch.setattr(
+        wandb_export,
+        "iter_runs",
+        lambda *_a, **_k: iter([{"name": "blind", "displayName": "blind", "files": None}]),
+    )
+    verdict = wandb_export.weights_verdict("e", "p")
+
+    assert verdict["total_weight_files_found"] == 0
+    assert verdict["weights_recoverable_from_wandb"] is False
+    assert verdict["runs_with_unreadable_file_list"] > 0
+    assert verdict["verdict_is_complete"] is False, (
+        "a verdict built from file lists it could not read must not read as complete"
+    )
+
+
+def test_a_clean_verdict_is_marked_complete(monkeypatch):
+    from tools.archive import wandb_export
+
+    monkeypatch.setattr(
+        wandb_export,
+        "iter_runs",
+        lambda *_a, **_k: iter(
+            [
+                {
+                    "name": "r",
+                    "displayName": "r",
+                    "files": {"edges": [{"node": {"name": "output.log", "sizeBytes": 3}}]},
+                }
+            ]
+        ),
+    )
+    verdict = wandb_export.weights_verdict("e", "p")
+
+    assert verdict["runs_with_unreadable_file_list"] == 0
+    assert verdict["verdict_is_complete"] is True
+    assert verdict["total_weight_files_found"] == 0
+
+
+def test_download_refuses_a_run_whose_file_list_is_null(monkeypatch, tmp_path):
+    """Named explicitly, so an empty download must raise rather than report success."""
+
+    from tools.archive import wandb_export
+
+    monkeypatch.setattr(
+        wandb_export,
+        "graphql",
+        lambda *_a, **_k: {"project": {"run": {"displayName": "r", "files": None}}},
+    )
+    with pytest.raises(wandb_export.WandbError, match="no readable file list"):
+        wandb_export.download_run_files("e", "p", "r", tmp_path)
