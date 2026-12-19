@@ -1,1 +1,8 @@
 *.parquet filter=lfs diff=lfs merge=lfs -text
+
+# Archived checkpoints (tools/archive/storage.py:GitLfsBackend). Scoped to the
+# archive directory rather than a bare *.pt, so a stray checkpoint written
+# anywhere else in the tree is caught by review instead of silently committed.
+archive/**/*.pt filter=lfs diff=lfs merge=lfs -text
+archive/**/*.pth filter=lfs diff=lfs merge=lfs -text
+archive/**/*.ckpt filter=lfs diff=lfs merge=lfs -text
