@@ -40,6 +40,45 @@ The `data/` directory contains reviewer-usable local artifacts that are already 
 
 In this repository, these bundled artifacts are important because they make at least part of the data lineage public and machine-readable inside the submission itself. They also distinguish repository-inspectable inputs from outputs that are only created during execution.
 
+#### These files are Git LFS pointers — `git lfs pull` is required
+
+A plain `git clone` does **not** give you the data. Every file in the table
+above is stored in Git LFS, so a fresh clone writes a ~130-byte text pointer in
+each file's place, and anything reading them fails or silently sees nothing.
+Before running any stage:
+
+```bash
+git lfs install
+git lfs pull                      # ~1.0 GB: ZINC 583 MB + PubChem 394 MB + fixtures
+git lfs ls-files -s               # confirm real sizes, not pointers
+```
+
+The CI workflow does this itself (`lfs: true` on checkout, and an explicit
+`lfs pull` on the remote host), which is why the requirement is easy to miss
+when running a stage by hand.
+
+#### Where the recorded absolute paths now live
+
+`reports/wandb_record/published_config.json` records the paths **as they were on
+the machine that produced the published runs**. That machine no longer exists,
+and the paths are kept unchanged because they are a record of what ran, not
+instructions. They resolve as follows in a current checkout:
+
+| Recorded in the published config | Where it is now |
+| --- | --- |
+| `/srv/mjepa` | the repository root (`APP_DIR`, defaulted in `scripts/ci/common.sh`) |
+| `/srv/mjepa/data/ZINC-canonicalized` | `data/ZINC-canonicalized/` (in LFS) |
+| `/srv/mjepa/data/tox21/data.csv` | `data/tox21/data.csv` (in LFS) |
+| `/srv/mjepa/scripts/ci/per_task_hparams/tox21_hparams.yaml` | `scripts/ci/per_task_hparams/tox21_hparams.yaml` |
+| `/data/mjepa/cache/*` | a writable cache root; `common.sh` probes and falls back when `/data/mjepa` is absent |
+| `/data/mjepa/cache/pretrain/encoder.pt` | **not recoverable** — see the Correction notice |
+
+The shell layer is already portable: `APP_DIR`, `VENV_DIR` and `DATA_ROOT` are
+defaults (`: "${APP_DIR:=/srv/mjepa}"`), and `common.sh` detects a writable data
+root rather than requiring `/data/mjepa`. Set `APP_DIR` to your checkout and
+point `--unlabeled-dir` at `data/ZINC-canonicalized` to run against the bundled
+corpus.
+
 ## Bundled vs external vs runtime-generated
 
 ### Bundled in the repository
